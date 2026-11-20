@@ -143,6 +143,22 @@ Instruction Instruction::For(std::vector<Instruction> body, uint64_t repeats) {
     return ins;
 }
 
+Instruction Instruction::Read(const std::string& var, uint32_t address) {
+    Instruction ins;
+    ins.type = InstructionType::READ;
+    ins.var = var;
+    ins.a.value = address;
+    return ins;
+}
+
+Instruction Instruction::Write(uint32_t address, Operand value) {
+    Instruction ins;
+    ins.type = InstructionType::WRITE;
+    ins.a.value = address;
+    ins.b = std::move(value);
+    return ins;
+}
+
 // ----------------------------------------------------------------------------
 bool Process::setInstructions(std::vector<Instruction> program) {
     if (forDepth(program) > MAX_FOR_DEPTH) return false;
@@ -230,7 +246,9 @@ long long Process::read(const Operand& operand) {
 void Process::run(const Instruction& ins, int core) {
     switch (ins.type) {
         case InstructionType::PRINT: {
-            std::string text = ins.msg.empty() ? "Hello world from " + name + "!" : ins.msg;
+            // PRINT(varC) prints just the value; only a bare PRINT() gets the default text.
+            std::string text = ins.msg.empty() && ins.var.empty()
+                             ? "Hello world from " + name + "!" : ins.msg;
             if (!ins.var.empty()) text += std::to_string(variables[ins.var]);
             logs.push_back("(" + timestamp() + ") Core:" + std::to_string(core)
                            + " \"" + text + "\"");
@@ -249,6 +267,12 @@ void Process::run(const Instruction& ins, int core) {
             sleepTicks = ins.ticks;
             break;
         case InstructionType::FOR:              // handled by executeNext
+            break;
+        // ponytail: READ/WRITE run through the MemoryManager (page faults, access
+        // violations); that hookup belongs to the Process/Scheduler memory work.
+        // Until then they take a tick and do nothing.
+        case InstructionType::READ:
+        case InstructionType::WRITE:
             break;
     }
 }

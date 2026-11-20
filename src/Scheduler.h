@@ -10,7 +10,9 @@
 // ============================================================================
 #include "Config.h"
 #include "Process.h"
+#include "MemoryManager.h"
 
+#include <memory>
 #include <string>
 #include <map>
 #include <deque>
@@ -35,7 +37,11 @@ public:
     bool isInitialized() const;
 
     //process checking
-    bool createProcess(const std::string& name);
+    // memSize 0 rolls a power of 2 in [min-mem-per-proc, max-mem-per-proc];
+    // an empty program generates a random one (min-ins..max-ins).
+    // False if the name exists, FORs nest too deeply, or not initialized.
+    bool createProcess(const std::string& name, uint32_t memSize = 0,
+                       std::vector<Instruction> program = {});
     bool hasProcess(const std::string& name) const;
 
     //copy of process state
@@ -58,8 +64,20 @@ public:
         std::size_t currentLine = 0;
         std::size_t totalLines = 0;
         bool finished = false;
+        bool crashed = false;
+        uint32_t memSize = 0;       // bytes allocated
+        uint32_t residentBytes = 0; // bytes of its pages in physical frames now
     };
     std::vector<ProcessInfo> listProcesses() const; // in creation order
+
+    // vmstat: core-ticks, i.e. every core counts once per CPU tick.
+    struct CpuTicks {
+        uint64_t idle = 0;
+        uint64_t active = 0;
+        uint64_t total = 0;
+    };
+    CpuTicks cpuTickStats() const;
+    MemoryManager::Stats memoryStats() const;   // zeros before initialize
 
 
 private:
@@ -100,6 +118,10 @@ private:
     //cycle tracking
     uint64_t cpuTicks = 0;
     uint64_t ticksSinceGeneration = 0;
+    uint64_t activeCoreTicks = 0;
+    uint64_t idleCoreTicks = 0;
+
+    std::unique_ptr<MemoryManager> memory;   // built by initialize() from cfg
 
     int nextPid = 1;
     int nextGeneratedProcess = 1;
@@ -111,6 +133,9 @@ private:
     void handleSleepingProcesses();
     void releaseCore(Core& core);
     void generateAutomaticProcess();
-    void addProcess(const std::string& name); // caller holds schedulerMutex
+    // caller holds schedulerMutex; false (nothing added) if the program is invalid
+    bool addProcess(const std::string& name, uint32_t memSize = 0,
+                    std::vector<Instruction> program = {});
+    uint32_t rollMemSize() const;
     void logMessage(const std::string& message);
 };

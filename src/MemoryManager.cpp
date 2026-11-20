@@ -97,6 +97,16 @@ MemoryManager::Stats MemoryManager::stats() const {
     return s;
 }
 
+uint32_t MemoryManager::residentBytes(int pid) const {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = spaces.find(pid);
+    if (it == spaces.end()) return 0;
+    uint32_t loaded = 0;
+    for (int f : it->second.pageTable)
+        if (f != NOT_LOADED) loaded++;
+    return loaded * frameSize;
+}
+
 // ----------------------------------------------------------------------------
 MemoryManager::Space& MemoryManager::spaceFor(int pid, uint32_t addr, uint32_t bytes) {
     auto it = spaces.find(pid);

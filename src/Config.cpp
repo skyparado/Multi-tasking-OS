@@ -9,6 +9,7 @@
 #include <map>
 #include <string>
 #include <cctype>
+#include <utility>
 
 namespace {
 
@@ -50,6 +51,17 @@ void takeU64(const std::string& key, const std::string& tok,
     if (v < lo || v > hi) {
         log << "[config] '" << key << "' value " << v << " is out of range ["
             << lo << ", " << hi << "]; using default " << field << ".\n";
+        return;
+    }
+    field = v;
+}
+
+// Memory keys: a power of 2 in [64, 65536], else keep the default and log why.
+void takeMem(const std::string& key, const std::string& tok, uint64_t& field, std::ostream& log) {
+    uint64_t v = 0;
+    if (!parseU64(tok, v) || v < 64 || v > 65536 || (v & (v - 1)) != 0) {
+        log << "[config] '" << key << "' value '" << tok
+            << "' is not a power of 2 in [64, 65536]; using default " << field << ".\n";
         return;
     }
     field = v;
@@ -143,6 +155,28 @@ Config Config::loadFromFile(const std::string& path, std::ostream& log) {
         takeU64("alternating-print-add", kv["alternating-print-add"], 0, 1, cfg.alternatingPrintAdd, log);
     if (has("batch-unit-ticks"))
         takeU64("batch-unit-ticks", kv["batch-unit-ticks"], 1, 1000000, cfg.batchUnitTicks, log);
+
+    // --- MO2 memory parameters ---
+    const struct { const char* key; uint64_t& field; } memKeys[] = {
+        {"max-overall-mem",  cfg.maxOverallMem},
+        {"mem-per-frame",    cfg.memPerFrame},
+        {"min-mem-per-proc", cfg.minMemPerProc},
+        {"max-mem-per-proc", cfg.maxMemPerProc},
+    };
+    for (const auto& m : memKeys) {
+        if (has(m.key)) takeMem(m.key, kv[m.key], m.field, log);
+        else log << "[config] '" << m.key << "' missing; using default " << m.field << ".\n";
+    }
+    // Physical memory must hold at least one frame (MemoryManager needs it).
+    if (cfg.memPerFrame > cfg.maxOverallMem) {
+        log << "[config] 'mem-per-frame' " << cfg.memPerFrame << " exceeds 'max-overall-mem' "
+            << cfg.maxOverallMem << "; using " << cfg.maxOverallMem << ".\n";
+        cfg.memPerFrame = cfg.maxOverallMem;
+    }
+    if (cfg.minMemPerProc > cfg.maxMemPerProc) {
+        log << "[config] 'min-mem-per-proc' exceeds 'max-mem-per-proc'; swapping them.\n";
+        std::swap(cfg.minMemPerProc, cfg.maxMemPerProc);
+    }
 
     return cfg;
 }

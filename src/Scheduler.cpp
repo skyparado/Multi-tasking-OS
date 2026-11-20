@@ -7,6 +7,7 @@
 #include <iomanip>
 #include <chrono>
 #include <algorithm>
+#include <random>
 
 static const int TICK_INTERVAL_MS = 50; // ms per cpu cycle
 
@@ -28,6 +29,12 @@ void Scheduler::initialize() {
 
         cpuTicks = 0;
         ticksSinceGeneration = 0;
+        activeCoreTicks = 0;
+        idleCoreTicks = 0;
+
+        // Config keeps both powers of 2 with mem-per-frame <= max-overall-mem.
+        memory = std::make_unique<MemoryManager>(
+            static_cast<uint32_t>(cfg.maxOverallMem), static_cast<uint32_t>(cfg.memPerFrame));
 
         // create  number of cpu cores
         cores.clear();
@@ -114,14 +121,15 @@ bool Scheduler::isInitialized() const {
 }
 
 
-bool Scheduler::createProcess(const std::string& name) {
+bool Scheduler::createProcess(const std::string& name, uint32_t memSize,
+                              std::vector<Instruction> program) {
     {
         std::lock_guard<std::mutex> lock(schedulerMutex);
 
         if (!initialized || shutdownRequested) {return false;}
         if (processes.find(name) != processes.end()) {return false;}
 
-        addProcess(name);
+        if (!addProcess(name, memSize, std::move(program))) {return false;}
     }
 
     logMessage("Process created: " + name);
@@ -234,7 +242,10 @@ void Scheduler::runOneCpuCycle() {
     //execute each core
     for (Core& core : cores) {
         if (!core.processName.empty()) {
+            activeCoreTicks++;
             executeCore(core);
+        } else {
+            idleCoreTicks++;
         }
     }
 
@@ -259,6 +270,7 @@ void Scheduler::runOneCpuCycle() {
 
         if (managed.process.finished) {
             managed.state = ProcessState::FINISHED;
+            memory->release(managed.process.pid);
         }
     }
 
@@ -342,6 +354,7 @@ void Scheduler::executeCore(Core& core) {
     //process is done
     if (process.finished) {
         managed.state = ProcessState::FINISHED;
+        memory->release(process.pid);   // finished or crashed: free its frames
         releaseCore(core);
         return;
     }
@@ -389,16 +402,30 @@ void Scheduler::generateAutomaticProcess() {
     addProcess(name);
 }
 
-void Scheduler::addProcess(const std::string& name) {
+// M in the spec: a power of 2 between min-mem-per-proc and max-mem-per-proc.
+uint32_t Scheduler::rollMemSize() const {
+    int lo = 6, hi = 6;
+    while ((1ULL << lo) < cfg.minMemPerProc) {lo++;}
+    while ((1ULL << hi) < cfg.maxMemPerProc) {hi++;}
+    static thread_local std::mt19937 rng{std::random_device{}()};
+    return 1u << std::uniform_int_distribution<int>(lo, hi)(rng);
+}
+
+bool Scheduler::addProcess(const std::string& name, uint32_t memSize,
+                           std::vector<Instruction> program) {
     ManagedProcess managed;
 
     managed.process.name = name;
-    managed.process.pid = nextPid++;
-    if (cfg.alternatingPrintAdd) {
+    if (!program.empty()) {
+        if (!managed.process.setInstructions(std::move(program))) {return false;}
+    } else if (cfg.alternatingPrintAdd) {
         managed.process.generateAlternating(cfg.minIns, cfg.maxIns);
     } else {
         managed.process.generateInstructions(cfg.minIns, cfg.maxIns);
     }
+    managed.process.pid = nextPid++;
+    managed.process.memSize = memSize != 0 ? memSize : rollMemSize();
+    memory->allocate(managed.process.pid, managed.process.memSize);
 
     managed.state = ProcessState::READY;
     managed.delayRemaining = 0;
@@ -406,6 +433,17 @@ void Scheduler::addProcess(const std::string& name) {
 
     processes.emplace(name, std::move(managed));
     readyQueue.push_back(name);
+    return true;
+}
+
+Scheduler::CpuTicks Scheduler::cpuTickStats() const {
+    std::lock_guard<std::mutex> lock(schedulerMutex);
+    return CpuTicks{idleCoreTicks, activeCoreTicks, idleCoreTicks + activeCoreTicks};
+}
+
+MemoryManager::Stats Scheduler::memoryStats() const {
+    std::lock_guard<std::mutex> lock(schedulerMutex);
+    return memory ? memory->stats() : MemoryManager::Stats{};
 }
 
 std::vector<Scheduler::ProcessInfo> Scheduler::listProcesses() const {
@@ -420,6 +458,9 @@ std::vector<Scheduler::ProcessInfo> Scheduler::listProcesses() const {
         info.currentLine = p.currentLine;
         info.totalLines = p.totalLines;
         info.finished = entry.second.state == ProcessState::FINISHED;
+        info.crashed = p.crashed;
+        info.memSize = p.memSize;
+        info.residentBytes = memory ? memory->residentBytes(p.pid) : 0;
         for (const Core& core : cores) {
             if (core.processName == p.name) {info.core = core.id;}
         }

@@ -122,7 +122,7 @@ static void test_gate_and_dispatch() {
 
         // create then re-attach: no 'not found'
         out.str("");
-        interp.handle("screen -s p01");
+        interp.handle("screen -s p01 256");
         check(contains(out.str(), "Process name: p01") && contains(out.str(), "Lines of code:"),
               "'screen -s' shows the process-smi view");
         out.str("");
@@ -136,7 +136,9 @@ static void test_gate_and_dispatch() {
         check(!console.isInProcessScreen(), "'exit' leaves the process screen");
         out.str("");
         interp.handle("process-smi");
-        check(contains(out.str(), "Unknown command"), "'process-smi' only works inside a screen");
+        check(contains(out.str(), "PROCESS-SMI") && contains(out.str(), "Memory Usage:") &&
+              contains(out.str(), "p01") && !contains(out.str(), "Unknown command"),
+              "main-menu 'process-smi' prints the memory summary");
         out.str("");
         interp.handle("screen -r p01");
         check(!contains(out.str(), "not found"),
@@ -171,7 +173,7 @@ static void test_gate_and_dispatch() {
 
         interp.handle("initialize");
         cfg.minIns = cfg.maxIns = 1;
-        interp.handle("screen -s done");
+        interp.handle("screen -s done 64");
         interp.handle("exit");
 
         Process p;
@@ -511,7 +513,7 @@ static void test_spec_output() {
         CommandInterpreter interp(cfg, console, sched, out);
         interp.handle("initialize");
         cfg.minIns = cfg.maxIns = 1;
-        interp.handle("screen -s short");
+        interp.handle("screen -s short 64");
 
         Process p;
         for (int i = 0; i < 60 && !(sched.getProcessSnapshot("short", p) && p.finished); ++i)
@@ -559,6 +561,195 @@ static void test_spec_output() {
         console.printScreenLs();
         check(contains(out.str(), "CPU utilization: 100%") && contains(out.str(), "Core: 0"),
               "screen -ls shows full utilization and running processes under a full queue");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MO2: memory config keys, screen -s/-c, the instruction parser, process-smi,
+// vmstat, and the screen -r crash message.
+static void test_mo2_interpreter() {
+    std::cout << "[mo2 interpreter]\n";
+    using CI = CommandInterpreter;
+    using T = InstructionType;
+
+    // memory keys: power of 2 in [64, 65536], else default
+    {
+        std::ostringstream log;
+        std::string path = writeTemp("test_cfg_mem.txt",
+            "max-overall-mem 1024\nmem-per-frame 128\nmin-mem-per-proc 256\nmax-mem-per-proc 512\n");
+        Config c = Config::loadFromFile(path, log);
+        check(c.maxOverallMem == 1024 && c.memPerFrame == 128 &&
+              c.minMemPerProc == 256 && c.maxMemPerProc == 512, "memory keys read");
+
+        path = writeTemp("test_cfg_mem.txt",
+            "max-overall-mem 1000\nmem-per-frame 32\nmin-mem-per-proc 131072\nmax-mem-per-proc abc\n");
+        c = Config::loadFromFile(path, log);
+        check(c.maxOverallMem == 16384 && c.memPerFrame == 64 &&
+              c.minMemPerProc == 4096 && c.maxMemPerProc == 4096,
+              "non-power-of-2 or out-of-range memory keys fall back to defaults");
+        check(contains(log.str(), "power of 2"), "bad memory key is logged");
+
+        path = writeTemp("test_cfg_mem.txt",
+            "max-overall-mem 128\nmem-per-frame 1024\nmin-mem-per-proc 4096\nmax-mem-per-proc 64\n");
+        c = Config::loadFromFile(path, log);
+        check(c.memPerFrame == 128, "mem-per-frame larger than max-overall-mem is capped to it");
+        check(c.minMemPerProc == 64 && c.maxMemPerProc == 4096, "min > max mem-per-proc is swapped");
+        std::remove(path.c_str());
+    }
+
+    // parse keeps the raw text for screen -c
+    {
+        auto pc = CI::parse("screen -c p 256 \"PRINT(\\\"a  b\\\")\"");
+        check(pc.flag == "-c" && pc.rawArgument == "p 256 \"PRINT(\\\"a  b\\\")\"",
+              "rawArgument keeps spacing and quotes");
+    }
+
+    // the spec's sample program
+    {
+        std::vector<Instruction> prog;
+        std::string err;
+        bool ok = CI::parseProgram("DECLARE varA 10; DECLARE varB 5; ADD varA varA varB; "
+                                   "WRITE 0x500 varA; READ varC 0x500; PRINT(\"Result: \" + varC)",
+                                   prog, err);
+        check(ok && prog.size() == 6, "spec sample parses into 6 instructions");
+        if (ok && prog.size() == 6) {
+            check(prog[0].type == T::DECLARE && prog[0].var == "varA" && prog[0].a.value == 10,
+                  "DECLARE varA 10");
+            check(prog[2].type == T::ADD && prog[2].a.var == "varA" && prog[2].b.var == "varB",
+                  "ADD varA varA varB");
+            check(prog[3].type == T::WRITE && prog[3].a.value == 0x500 && prog[3].b.var == "varA",
+                  "WRITE 0x500 varA reads the address as hex");
+            check(prog[4].type == T::READ && prog[4].var == "varC" && prog[4].a.value == 0x500,
+                  "READ varC 0x500");
+            check(prog[5].type == T::PRINT && prog[5].msg == "Result: " && prog[5].var == "varC",
+                  "PRINT(\"Result: \" + varC)");
+        }
+    }
+
+    // more syntax
+    {
+        std::vector<Instruction> prog;
+        std::string err;
+        check(CI::parseProgram("PRINT(\"a;b\")", prog, err) && prog.size() == 1 && prog[0].msg == "a;b",
+              "';' inside quotes does not split");
+        check(CI::parseProgram("ADD(x, x, 1); SUBTRACT y 0x10 x; SLEEP 3; PRINT(x); PRINT()", prog, err) &&
+              prog.size() == 5 && prog[1].a.value == 16 && prog[3].var == "x" && prog[3].msg.empty(),
+              "paren and space forms, hex literals, PRINT(var), PRINT()");
+        check(CI::parseProgram("FOR([PRINT(\"hi\"); ADD x x 1], 3)", prog, err) &&
+              prog.size() == 1 && prog[0].type == T::FOR && prog[0].body.size() == 2 &&
+              prog[0].repeats == 3, "FOR([a; b], 3) parses its body");
+        check(CI::parseProgram("FOR([FOR([FOR([PRINT()], 2)], 2)], 2)", prog, err),
+              "FOR nested 3 deep is allowed");
+        check(!CI::parseProgram("FOR([FOR([FOR([FOR([PRINT()], 2)], 2)], 2)], 2)", prog, err),
+              "FOR nested 4 deep is rejected");
+        check(!CI::parseProgram("DECLARE 5 x", prog, err), "bad DECLARE rejected");
+        check(!CI::parseProgram("SLEEP 300", prog, err), "SLEEP above uint8 rejected");
+        check(!CI::parseProgram("JUMP 4", prog, err) && contains(err, "unknown instruction"),
+              "unknown instruction rejected");
+        check(!CI::parseProgram("", prog, err), "0 instructions rejected");
+        std::string fifty;
+        for (int i = 0; i < 50; ++i) fifty += "PRINT();";
+        check(CI::parseProgram(fifty, prog, err) && prog.size() == 50, "50 instructions allowed");
+        check(!CI::parseProgram(fifty + "PRINT()", prog, err), "51 instructions rejected");
+    }
+
+    // a parsed program runs on a Process
+    {
+        std::vector<Instruction> prog;
+        std::string err;
+        CI::parseProgram("DECLARE varA 10; DECLARE varB 5; ADD varA varA varB; PRINT(\"Result: \" + varA)",
+                         prog, err);
+        Process p;
+        p.name = "calc";
+        p.setInstructions(prog);
+        runToEnd(p);
+        check(!p.logs.empty() && contains(p.logs.back(), "\"Result: 15\""),
+              "parsed program prints Result: 15");
+    }
+
+    // crash message
+    {
+        Process p;
+        p.name = "faulty";
+        p.crashed = p.finished = true;
+        p.crashTime = "13:05:09";
+        p.crashAddress = 0x500;
+        check(CI::crashMessage(p) == "Process faulty shut down due to memory access violation "
+                                     "error that occurred at 13:05:09. 0x500 invalid.",
+              "crash message matches the spec");
+    }
+
+    // commands end to end
+    {
+        std::ostringstream out;
+        Config cfg;
+        Console console(out);
+        Scheduler sched(cfg, out);
+        CommandInterpreter interp(cfg, console, sched, out);
+        interp.handle("initialize");
+
+        out.str("");
+        interp.handle("screen -s m1");
+        check(contains(out.str(), "requires a memory size"), "screen -s without memory is a clear error");
+        out.str("");
+        interp.handle("screen -s m1 100");
+        check(contains(out.str(), "invalid memory allocation"), "screen -s non-power-of-2 rejected");
+        out.str("");
+        interp.handle("screen -s m1 32");
+        check(contains(out.str(), "invalid memory allocation"), "screen -s below 64 rejected");
+        out.str("");
+        interp.handle("screen -s m1 131072");
+        check(contains(out.str(), "invalid memory allocation"), "screen -s above 65536 rejected");
+        check(!sched.hasProcess("m1"), "no process made on a bad size");
+
+        out.str("");
+        interp.handle("screen -s m1 128");
+        check(console.isInProcessScreen() && contains(out.str(), "Process name: m1"),
+              "screen -s <name> <mem> enters the screen");
+        interp.handle("exit");
+
+        out.str("");
+        interp.handle("screen -c q1 256 \"DECLARE varA 10; DECLARE varB 5; ADD varA varA varB; "
+                      "WRITE 0x500 varA; READ varC 0x500; PRINT(\\\"Result: \\\" + varC)\"");
+        check(contains(out.str(), "Process q1 created") && sched.hasProcess("q1"),
+              "screen -c with the spec sample creates the process");
+        check(!console.isInProcessScreen(), "screen -c stays on the main menu");
+        out.str("");
+        interp.handle("screen -c q2 256 \"\"");
+        check(contains(out.str(), "invalid command"), "screen -c with 0 instructions: invalid command");
+        out.str("");
+        interp.handle("screen -c q3 100 \"PRINT()\"");
+        check(contains(out.str(), "invalid memory allocation"), "screen -c checks the memory size");
+        out.str("");
+        interp.handle("screen -c q4");
+        check(contains(out.str(), "requires a memory size"), "screen -c without memory is a clear error");
+
+        bool sized = false;
+        for (const auto& row : sched.listProcesses())
+            if (row.name == "m1") sized = row.memSize == 128;
+        check(sized, "the process gets the memory size it asked for");
+
+        out.str("");
+        interp.handle("process-smi");
+        check(contains(out.str(), "PROCESS-SMI") && contains(out.str(), "CPU-Util:") &&
+              contains(out.str(), "Memory Util:"),
+              "process-smi prints the memory summary");
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        out.str("");
+        interp.handle("vmstat");
+        const std::string v = out.str();
+        check(contains(v, "B total memory") && contains(v, "B used memory") &&
+              contains(v, "B free memory") && contains(v, "idle cpu ticks") &&
+              contains(v, "active cpu ticks") && contains(v, "total cpu ticks") &&
+              contains(v, "pages paged in") && contains(v, "pages paged out"),
+              "vmstat prints every field the spec lists");
+        Scheduler::CpuTicks t = sched.cpuTickStats();
+        check(t.total > 0 && t.total == t.idle + t.active, "cpu ticks add up");
+
+        out.str("");
+        interp.handle("screen -s m1 128");
+        check(contains(out.str(), "already exists"), "duplicate name rejected");
     }
 }
 
@@ -661,6 +852,7 @@ int main() {
     test_alternating();
     test_spec_output();
     test_memory();
+    test_mo2_interpreter();
 
     std::cout << "----------------------------------------\n";
     std::cout << g_checks - g_failures << "/" << g_checks << " checks passed.\n";

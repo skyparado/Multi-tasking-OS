@@ -73,6 +73,9 @@ public:
     };
     Stats stats() const;
 
+    // Bytes of pid's pages that sit in physical frames right now (process-smi).
+    uint32_t residentBytes(int pid) const;
+
 private:
     static constexpr int NOT_LOADED = -1;
 

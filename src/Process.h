@@ -17,7 +17,7 @@
 #include <map>
 #include <vector>
 
-enum class InstructionType { PRINT, DECLARE, ADD, SUBTRACT, SLEEP, FOR };
+enum class InstructionType { PRINT, DECLARE, ADD, SUBTRACT, SLEEP, FOR, READ, WRITE };
 
 // An instruction's source value: a variable name, or a literal if `var` is empty.
 struct Operand {
@@ -44,6 +44,9 @@ struct Instruction {
     static Instruction Subtract(const std::string& var, Operand a, Operand b);
     static Instruction Sleep(uint8_t ticks);
     static Instruction For(std::vector<Instruction> body, uint64_t repeats);
+    // MO2. READ: var <- uint16 at address a.value. WRITE: uint16 at a.value <- b.
+    static Instruction Read(const std::string& var, uint32_t address);
+    static Instruction Write(uint32_t address, Operand value);
 };
 
 struct Process {
@@ -56,6 +59,13 @@ struct Process {
     std::vector<Instruction> instructions;
     std::map<std::string, uint16_t> variables;
     uint8_t     sleepTicks = 0;     // > 0: asleep, the Scheduler must free its core
+
+    // MO2 memory. On an access violation, whoever runs READ/WRITE sets crashed,
+    // finished, crashTime ("HH:MM:SS") and crashAddress; screen -r reports them.
+    uint32_t    memSize = 0;        // bytes, a power of 2 in [64, 65536]
+    bool        crashed = false;
+    std::string crashTime;
+    uint32_t    crashAddress = 0;
 
     // Load a program. Returns false and changes nothing if FORs nest too deeply.
     bool setInstructions(std::vector<Instruction> program);
