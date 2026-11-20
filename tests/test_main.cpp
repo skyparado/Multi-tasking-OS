@@ -10,6 +10,7 @@
 #include "../src/Scheduler.h"
 #include "../src/CommandInterpreter.h"
 #include "../src/Process.h"
+#include "../src/MemoryManager.h"
 
 #include <iostream>
 #include <sstream>
@@ -562,6 +563,95 @@ static void test_spec_output() {
 }
 
 // ---------------------------------------------------------------------------
+static std::string readFile(const std::string& path) {
+    std::ifstream f(path);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+static void test_memory() {
+    std::cout << "[memory manager]\n";
+    const std::string store = "test-backing-store.txt";
+
+    check(!MemoryManager::isValidMemSize(32) && MemoryManager::isValidMemSize(64) &&
+          !MemoryManager::isValidMemSize(100) && MemoryManager::isValidMemSize(65536) &&
+          !MemoryManager::isValidMemSize(131072),
+          "memory size must be a power of 2 in [64, 65536]");
+
+    {
+        // 2 frames of 64 bytes; pid 1 has 4 pages (256 bytes).
+        MemoryManager mm(128, 64, store);
+        check(!mm.allocate(1, 100), "allocate rejects a non-power-of-2 size");
+        check(mm.allocate(1, 256), "allocate accepts 256 bytes");
+        check(!mm.allocate(1, 256), "allocate rejects a pid that already has memory");
+        check(mm.stats().usedBytes == 0, "allocate takes no frames (demand paging)");
+
+        uint16_t v = 99;
+        check(!mm.readU16(1, 0x10, v), "first touch of a page is a page fault (not ready)");
+        check(mm.readU16(1, 0x10, v) && v == 0, "never-written memory reads 0 after the retry");
+        check(mm.writeU16(1, 0x10, 42), "write to a loaded page succeeds at once");
+        check(mm.readU16(1, 0x10, v) && v == 42, "read returns the written value");
+        check(mm.writeU16(1, 0x12, 70000 % 65536) && mm.readU16(1, 0x12, v) && v == 4464,
+              "uint16 stores both bytes");
+
+        bool threw = false;
+        try { mm.writeU16(1, 0x100, 1); } catch (const AccessViolation& e) { threw = e.address == 0x100; }
+        check(threw, "write past the process's memory throws AccessViolation with its address");
+        threw = false;
+        try { mm.readU16(1, 0xFF, v); } catch (const AccessViolation&) { threw = true; }
+        check(threw, "a uint16 hanging off the last byte is a violation");
+        threw = false;
+        try { mm.access(2, 0); } catch (const AccessViolation&) { threw = true; }
+        check(threw, "access by a pid with no memory is a violation");
+
+        // Fill the second frame, then force a FIFO eviction of page 0.
+        check(!mm.access(1, 0x40) && mm.access(1, 0x40), "page 1 faults once, then is loaded");
+        check(mm.stats().usedBytes == 128 && mm.stats().freeBytes == 0, "both frames used");
+        check(!mm.access(1, 0x80), "page 2 faults with no free frame");
+        MemoryManager::Stats s = mm.stats();
+        check(s.pagedIn == 3 && s.pagedOut == 1, "3 pages paged in, 1 paged out");
+        const std::string file = readFile(store);
+        check(contains(file, "[pid 1, page 0") && contains(file, "2A 00"),
+              "evicted page 0 (oldest, FIFO) is in the backing store file with its data");
+
+        check(!mm.readU16(1, 0x10, v), "evicted page faults again");
+        check(mm.readU16(1, 0x10, v) && v == 42, "page restored from the backing store keeps 42");
+        check(mm.stats().pagedOut == 2, "bringing page 0 back evicted page 1 (next oldest)");
+
+        mm.release(1);
+        s = mm.stats();
+        check(s.usedBytes == 0 && s.freeBytes == 128, "release frees every frame");
+        check(contains(readFile(store), "0 page(s)"), "release clears the process's backing-store pages");
+        check(mm.allocate(1, 64), "a released pid can allocate again");
+    }
+
+    {
+        // 4 cores hammering one manager with fewer frames than pages.
+        MemoryManager mm(256, 64, store);
+        std::vector<std::thread> cores;
+        bool ok[4] = {false, false, false, false};
+        for (int pid = 0; pid < 4; ++pid) mm.allocate(pid, 256);
+        for (int pid = 0; pid < 4; ++pid) {
+            cores.emplace_back([&mm, &ok, pid] {
+                bool good = true;
+                for (uint16_t i = 0; i < 50; ++i) {
+                    const uint32_t addr = (i * 2u) % 256u;
+                    while (!mm.writeU16(pid, addr, static_cast<uint16_t>(pid * 1000 + i))) {}
+                    uint16_t got = 0;
+                    while (!mm.readU16(pid, addr, got)) {}
+                    good = good && got == pid * 1000 + i;
+                }
+                ok[pid] = good;
+            });
+        }
+        for (std::thread& t : cores) t.join();
+        check(ok[0] && ok[1] && ok[2] && ok[3], "concurrent cores read back their own writes");
+    }
+    std::remove(store.c_str());
+}
+
+// ---------------------------------------------------------------------------
 int main() {
     std::cout << "Running CSOPESY interpreter + config + process tests...\n";
     test_parse();
@@ -570,6 +660,7 @@ int main() {
     test_process();
     test_alternating();
     test_spec_output();
+    test_memory();
 
     std::cout << "----------------------------------------\n";
     std::cout << g_checks - g_failures << "/" << g_checks << " checks passed.\n";

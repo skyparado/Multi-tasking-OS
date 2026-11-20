@@ -15,3 +15,4 @@ csopesy-log.txt
 !.vscode/tasks.json
 !.vscode/launch.json
 *.user
+csopesy-backing-store.txt

@@ -103,6 +103,8 @@ MODULE OWNERSHIP
 ----------------
 Sky   : Command Interpreter (src/CommandInterpreter.*) + Config (src/Config.*),
         plus tests/test_main.cpp.
+        MO2: Memory Manager (src/MemoryManager.*): demand paging, FIFO
+        replacement, backing store csopesy-backing-store.txt, vmstat stats.
 Theo  : Process + Instructions (src/Process.*).
 Khyle : Console UI / Display (src/Console.*).
 Ethan : Scheduler + Main/Controller (src/Scheduler.*, src/main.cpp: tick loop,

@@ -12,6 +12,7 @@ add_executable(csopesy
     src/Console.cpp
     src/Scheduler.cpp
     src/Process.cpp
+    src/MemoryManager.cpp
 )
 
 # Visual Studio runs the exe from its build folder, where 'initialize' looks for
@@ -30,6 +31,7 @@ add_executable(csopesy_tests
     src/Console.cpp
     src/Scheduler.cpp
     src/Process.cpp
+    src/MemoryManager.cpp
 )
 
 enable_testing()
