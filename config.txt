@@ -1,0 +1,8 @@
+num-cpu 1
+scheduler "rr"
+quantum-cycles 10
+batch-process-freq 10
+min-ins 30
+max-ins 45
+delay-per-exec 2
+batch-unit-ticks 30

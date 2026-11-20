@@ -1,0 +1,582 @@
+// ============================================================================
+// test_main.cpp  -  unit tests for the Command Interpreter, Config, Process, and
+//                   Scheduler modules
+//
+// Tiny assertion harness (no external framework). Builds as its own executable
+// and drives the real modules through injected string streams.
+// ============================================================================
+#include "../src/Config.h"
+#include "../src/Console.h"
+#include "../src/Scheduler.h"
+#include "../src/CommandInterpreter.h"
+#include "../src/Process.h"
+
+#include <iostream>
+#include <sstream>
+#include <fstream>
+#include <string>
+#include <cstdio>
+#include <regex>
+#include <set>
+#include <vector>
+#include <chrono>
+#include <thread>
+
+static int g_failures = 0;
+static int g_checks   = 0;
+
+static void check(bool cond, const std::string& what) {
+    ++g_checks;
+    if (!cond) {
+        ++g_failures;
+        std::cout << "  FAIL: " << what << "\n";
+    }
+}
+
+static bool contains(const std::string& hay, const std::string& needle) {
+    return hay.find(needle) != std::string::npos;
+}
+
+// Write a temp config file, return its path.
+static std::string writeTemp(const std::string& name, const std::string& body) {
+    std::ofstream f(name);
+    f << body;
+    f.close();
+    return name;
+}
+
+// ---------------------------------------------------------------------------
+static void test_parse() {
+    std::cout << "[parse]\n";
+    using CI = CommandInterpreter;
+
+    auto a = CI::parse("screen -s p01");
+    check(a.command == "screen" && a.flag == "-s" && a.argument == "p01",
+          "'screen -s p01' splits into command/flag/argument");
+
+    auto b = CI::parse("scheduler-start");
+    check(b.command == "scheduler-start" && b.flag.empty() && b.argument.empty(),
+          "'scheduler-start' is command only");
+
+    auto c = CI::parse("");
+    check(c.command.empty() && c.flag.empty() && c.argument.empty(),
+          "blank line yields empty parse");
+
+    auto d = CI::parse("   screen    -r    my proc  ");
+    check(d.command == "screen" && d.flag == "-r" && d.argument == "my proc",
+          "extra whitespace trimmed; multi-word argument preserved");
+
+    auto e = CI::parse("process-smi");
+    check(e.command == "process-smi" && e.flag.empty(),
+          "'process-smi' recognized as a bare command");
+}
+
+// ---------------------------------------------------------------------------
+static void test_gate_and_dispatch() {
+    std::cout << "[gate + dispatch]\n";
+
+    // ---- before initialize ----
+    {
+        std::ostringstream out;
+        Config cfg;
+        Console console(out);
+        Scheduler sched(cfg, out);
+        CommandInterpreter interp(cfg, console, sched, out);
+
+        bool cont = interp.handle("screen -ls");
+        check(cont, "non-exit command keeps the loop alive");
+        check(contains(out.str(), "Please run 'initialize' first."),
+              "commands blocked before initialize");
+        check(!interp.isInitialized(), "not initialized yet");
+
+        // exit works even before initialize
+        check(interp.handle("exit") == false, "'exit' returns false before init");
+    }
+
+    // ---- unknown / errors after initialize ----
+    {
+        std::ostringstream out;
+        Config cfg;
+        Console console(out);
+        Scheduler sched(cfg, out);
+        CommandInterpreter interp(cfg, console, sched, out);
+
+        interp.handle("initialize");
+        check(interp.isInitialized(), "initialize sets the initialized flag");
+
+        out.str("");
+        interp.handle("foobar");
+        check(contains(out.str(), "Unknown command: 'foobar'."),
+              "unknown command reported");
+
+        out.str("");
+        interp.handle("screen -s");
+        check(contains(out.str(), "requires a process name"),
+              "missing argument for 'screen -s' reported");
+
+        out.str("");
+        interp.handle("screen -r ghost");
+        check(contains(out.str(), "Process ghost not found."),
+              "'screen -r' on missing process reports not found");
+
+        // create then re-attach: no 'not found'
+        out.str("");
+        interp.handle("screen -s p01");
+        check(contains(out.str(), "Process name: p01") && contains(out.str(), "Lines of code:"),
+              "'screen -s' shows the process-smi view");
+        out.str("");
+        interp.handle("scheduler-start");
+        check(!sched.isRunning() && contains(out.str(), "Unknown command"),
+              "main-menu commands are rejected inside a process screen");
+        out.str("");
+        interp.handle("process-smi");
+        check(contains(out.str(), "ID: "), "'process-smi' works inside a screen");
+        interp.handle("exit");
+        check(!console.isInProcessScreen(), "'exit' leaves the process screen");
+        out.str("");
+        interp.handle("process-smi");
+        check(contains(out.str(), "Unknown command"), "'process-smi' only works inside a screen");
+        out.str("");
+        interp.handle("screen -r p01");
+        check(!contains(out.str(), "not found"),
+              "'screen -r' finds a process created by 'screen -s'");
+        check(sched.hasProcess("p01"), "scheduler registered the created process");
+        interp.handle("exit");
+
+        // scheduler-start / stop dispatch
+        out.str("");
+        interp.handle("scheduler-start");
+        check(sched.isRunning(), "scheduler-start starts the scheduler");
+        interp.handle("scheduler-stop");
+        check(!sched.isRunning(), "scheduler-stop stops the scheduler");
+        interp.handle("scheduler-test");
+        check(sched.isRunning(), "scheduler-test also starts the scheduler");
+        interp.handle("scheduler-stop");
+
+        // report-util dispatch
+        out.str("");
+        interp.handle("report-util");
+        check(contains(out.str(), "Report generated at") && contains(out.str(), "csopesy-log.txt"),
+              "report-util dispatched");
+    }
+
+    // ---- finished processes: listed by screen -ls, no longer re-attachable ----
+    {
+        std::ostringstream out;
+        Config cfg;
+        Console console(out);
+        Scheduler sched(cfg, out);
+        CommandInterpreter interp(cfg, console, sched, out);
+
+        interp.handle("initialize");
+        cfg.minIns = cfg.maxIns = 1;
+        interp.handle("screen -s done");
+        interp.handle("exit");
+
+        Process p;
+        for (int i = 0; i < 100 && !(sched.getProcessSnapshot("done", p) && p.finished); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        check(p.finished, "a 1-line process finishes on the scheduler");
+
+        out.str("");
+        interp.handle("screen -ls");
+        std::regex row("done +\\(\\d\\d/\\d\\d/\\d{4} \\d\\d:\\d\\d:\\d\\d[AP]M\\) +Finished +1 / 1\n");
+        check(contains(out.str(), "Finished processes:") && std::regex_search(out.str(), row),
+              "screen -ls lists the finished process with its creation time");
+
+        out.str("");
+        interp.handle("screen -r done");
+        check(contains(out.str(), "Process done not found."),
+              "'screen -r' on a finished process reports not found");
+    }
+}
+
+// ---------------------------------------------------------------------------
+static void test_config() {
+    std::cout << "[config]\n";
+
+    // valid config
+    {
+        std::ostringstream log;
+        std::string path = writeTemp("test_cfg_valid.txt",
+            "num-cpu 8\nscheduler \"fcfs\"\nquantum-cycles 10\n"
+            "batch-process-freq 2\nmin-ins 500\nmax-ins 1500\ndelays-per-exec 3\n");
+        Config c = Config::loadFromFile(path, log);
+        check(c.numCpu == 8, "num-cpu read");
+        check(c.scheduler == "fcfs", "scheduler read (quotes stripped)");
+        check(c.quantumCycles == 10, "quantum-cycles read");
+        check(c.batchProcessFreq == 2, "batch-process-freq read");
+        check(c.minIns == 500 && c.maxIns == 1500, "min/max-ins read");
+        check(c.delaysPerExec == 3, "delays-per-exec read");
+        std::remove(path.c_str());
+    }
+
+    // out-of-range -> defaults
+    {
+        std::ostringstream log;
+        std::string path = writeTemp("test_cfg_bad.txt",
+            "num-cpu 999\nscheduler banana\nquantum-cycles 0\ndelays-per-exec abc\n");
+        Config c = Config::loadFromFile(path, log);
+        check(c.numCpu == 4, "num-cpu out of range falls back to default 4");
+        check(c.scheduler == "rr", "invalid scheduler falls back to default rr");
+        check(c.quantumCycles == 5, "quantum-cycles=0 (below range) falls back to 5");
+        check(c.delaysPerExec == 0, "non-numeric delays-per-exec falls back to 0");
+        check(contains(log.str(), "out of range") || contains(log.str(), "invalid"),
+              "validation warnings logged");
+        std::remove(path.c_str());
+    }
+
+    // missing file -> all defaults
+    {
+        std::ostringstream log;
+        Config c = Config::loadFromFile("this_file_does_not_exist.txt", log);
+        check(c.numCpu == 4 && c.scheduler == "rr" && c.minIns == 1000,
+              "missing file uses all defaults");
+        check(contains(log.str(), "could not open"), "missing file reported");
+    }
+
+    // accepts the sample spelling "delay-per-exec"
+    {
+        std::ostringstream log;
+        std::string path = writeTemp("test_cfg_altkey.txt", "delay-per-exec 7\n");
+        Config c = Config::loadFromFile(path, log);
+        check(c.delaysPerExec == 7, "accepts 'delay-per-exec' spelling");
+        check(c.alternatingPrintAdd == 0, "alternating-print-add is off when missing");
+        check(!contains(log.str(), "alternating-print-add"), "missing optional key is not warned about");
+        std::remove(path.c_str());
+    }
+
+    // batch-unit-ticks: defaults to the spec's 1, 0 is out of range
+    {
+        std::ostringstream log;
+        std::string path = writeTemp("test_cfg_unit.txt", "batch-unit-ticks 30\n");
+        check(Config::loadFromFile(path, log).batchUnitTicks == 30, "batch-unit-ticks read");
+        std::remove(path.c_str());
+
+        path = writeTemp("test_cfg_unit.txt", "batch-unit-ticks 0\n");
+        check(Config::loadFromFile(path, log).batchUnitTicks == 1,
+              "batch-unit-ticks out of range falls back to 1");
+        std::remove(path.c_str());
+    }
+
+    // alternating-print-add: 1 turns it on, anything but 0/1 keeps it off
+    {
+        std::ostringstream log;
+        std::string path = writeTemp("test_cfg_alt.txt", "alternating-print-add 1\n");
+        check(Config::loadFromFile(path, log).alternatingPrintAdd == 1, "alternating-print-add read");
+        std::remove(path.c_str());
+
+        path = writeTemp("test_cfg_alt.txt", "alternating-print-add 2\n");
+        check(Config::loadFromFile(path, log).alternatingPrintAdd == 0,
+              "alternating-print-add out of range falls back to off");
+        std::remove(path.c_str());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Run a process the way the Scheduler will: one line or one sleep tick at a time.
+static void runToEnd(Process& p) {
+    for (int guard = 0; guard < 1000000 && !p.finished; ++guard) {
+        if (p.sleepTicks > 0) p.tickSleep();
+        else p.executeNext(0);
+    }
+}
+
+// Record the instruction types, deepest FOR nesting, and stored size of a block.
+static void scan(const std::vector<Instruction>& block, int depth,
+                 std::set<InstructionType>& seen, int& deepest, std::size_t& stored) {
+    for (const Instruction& ins : block) {
+        seen.insert(ins.type);
+        ++stored;
+        if (ins.type == InstructionType::FOR) {
+            if (depth + 1 > deepest) deepest = depth + 1;
+            scan(ins.body, depth + 1, seen, deepest, stored);
+        }
+    }
+}
+
+// Quiz Q5: every second line prints x, and x rises by 1-10 between prints.
+static void test_alternating() {
+    std::cout << "[alternating]\n";
+
+    // 10001 is above MAX_STORED_LINES, so this also covers the repeated block and
+    // the leftover line, which must still be a PRINT.
+    for (uint64_t lines : {uint64_t{10}, uint64_t{10001}}) {
+        Process p;
+        p.name = "proc-01";
+        p.generateAlternating(lines, lines);
+        check(p.variables.count("x") == 1 && p.variables["x"] == 0, "x starts at 0 in the symbol table");
+        check(p.totalLines == lines, "program has the requested number of lines");
+
+        runToEnd(p);
+        check(p.finished && p.currentLine == lines, "program runs every line");
+        check(p.logs.size() == (lines + 1) / 2, "every second line is a PRINT");
+
+        bool stepsOk = !p.logs.empty();
+        int previous = 0;
+        for (std::size_t i = 0; i < p.logs.size() && stepsOk; ++i) {
+            const std::string marker = "\"Value from: ";
+            const std::size_t at = p.logs[i].find(marker);
+            if (at == std::string::npos) { stepsOk = false; break; }
+            const int value = std::stoi(p.logs[i].substr(at + marker.size()));
+            const int step = value - previous;
+            stepsOk = i == 0 ? value == 0 : (step >= 1 && step <= 10);
+            previous = value;
+        }
+        check(stepsOk, "PRINT shows x starting at 0 and rising by 1-10 each time");
+    }
+}
+
+static void test_process() {
+    std::cout << "[process]\n";
+    using I = Instruction;
+
+    // PRINT: default message, spec log format, custom message with one variable
+    {
+        Process p;
+        p.name = "p01";
+        p.setInstructions({I::Print(), I::Declare("x", 7), I::Print("Value from: ", "x")});
+        p.executeNext(2);
+        const std::regex format(
+            R"(^\(\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}[AP]M\) Core:2 "Hello world from p01!"$)");
+        check(p.logs.size() == 1 && std::regex_match(p.logs[0], format),
+              "PRINT logs the default message in the spec's format");
+        runToEnd(p);
+        check(p.logs.size() == 2 && contains(p.logs[1], "\"Value from: 7\""),
+              "PRINT appends one variable to a custom message");
+    }
+
+    // DECLARE / ADD / SUBTRACT, auto-declare, clamp. The trailing PRINT keeps the
+    // process unfinished so its variables can still be read.
+    {
+        Process p;
+        p.setInstructions({
+            I::Declare("a", 10),
+            I::Add("b", "a", 5),
+            I::Subtract("c", "b", "a"),
+            I::Add("d", "ghost", 1),
+            I::Add("high", 65535, 1),
+            I::Subtract("low", 3, 5),
+            I::Declare("big", 70000),
+            I::Add("a", "a", "a"),
+            I::Print()});
+        for (int i = 0; i < 8; ++i) p.executeNext(0);
+        check(p.variables["a"] == 20, "ADD can overwrite its own source");
+        check(p.variables["b"] == 15, "ADD adds a variable and a literal");
+        check(p.variables["c"] == 5, "SUBTRACT subtracts two variables");
+        check(p.variables["d"] == 1 && p.variables.count("ghost") == 1
+                  && p.variables["ghost"] == 0, "undeclared variable auto-declared as 0");
+        check(p.variables["high"] == 65535, "ADD clamps at 65535");
+        check(p.variables["low"] == 0, "SUBTRACT clamps at 0");
+        check(p.variables["big"] == 65535, "DECLARE clamps at 65535");
+    }
+
+    // SLEEP: no execution until woken; a process cannot finish while asleep
+    {
+        Process p;
+        p.setInstructions({I::Sleep(2), I::Print()});
+        p.executeNext(0);
+        check(p.sleepTicks == 2 && p.currentLine == 1, "SLEEP puts the process to sleep");
+        p.executeNext(0);
+        check(p.currentLine == 1 && p.logs.empty(), "a sleeping process executes nothing");
+        p.tickSleep();
+        p.tickSleep();
+        check(p.sleepTicks == 0, "sleep ends after X ticks");
+        p.executeNext(0);
+        check(p.finished && p.logs.size() == 1, "process resumes after waking");
+
+        Process q;
+        q.setInstructions({I::Sleep(1)});
+        q.executeNext(0);
+        check(!q.finished, "process ending in SLEEP is not finished while asleep");
+        q.tickSleep();
+        check(q.finished, "process ending in SLEEP finishes when it wakes");
+    }
+
+    // FOR: 3 nested levels run and count correctly; a 4th level is refused
+    {
+        Process p;
+        p.setInstructions({
+            I::For({I::For({I::For({I::Add("n", "n", 1)}, 2)}, 3)}, 2),
+            I::Print("n=", "n")});
+        check(p.totalLines == 13, "total lines count FOR body * repeats");
+        runToEnd(p);
+        check(p.finished && p.currentLine == 13, "current line ends at total lines");
+        check(p.logs.size() == 1 && contains(p.logs[0], "\"n=12\""),
+              "3-level nested FOR runs its body 2*3*2 times");
+
+        Process skip;
+        skip.setInstructions({I::For({I::Print()}, 0), I::For({}, 5), I::Print()});
+        runToEnd(skip);
+        check(skip.finished && skip.logs.size() == 1, "empty and 0-repeat FORs are skipped");
+
+        Process deep;
+        const auto four = I::For({I::For({I::For({I::For({I::Print()}, 1)}, 1)}, 1)}, 1);
+        check(!deep.setInstructions({four}) && deep.totalLines == 0,
+              "FOR nested 4 levels is refused");
+    }
+
+    // A copy made in the middle of a FOR must not depend on the original
+    {
+        Process original;
+        original.setInstructions({I::For({I::Print(), I::Print()}, 3)});
+        for (int i = 0; i < 3; ++i) original.executeNext(0);
+        Process copy = original;
+        original = Process();
+        runToEnd(copy);
+        check(copy.finished && copy.logs.size() == 6, "copied process continues correctly");
+    }
+
+    // Finishing frees instructions and variables but keeps what process-smi shows
+    {
+        Process p;
+        p.setInstructions({I::Declare("x", 1), I::Print()});
+        runToEnd(p);
+        check(p.instructions.empty() && p.variables.empty(),
+              "instructions and variables released on finish");
+        check(p.logs.size() == 1 && p.totalLines == 2, "logs and line counts kept on finish");
+    }
+
+    // Random programs: right length, valid nesting, all types, run to completion
+    {
+        bool inRange = true, completes = true;
+        std::set<InstructionType> seen;
+        int deepest = 0;
+        for (int i = 0; i < 30; ++i) {
+            Process p;
+            p.name = "gen";
+            p.generateInstructions(1000, 2000);
+            inRange = inRange && p.totalLines >= 1000 && p.totalLines <= 2000;
+            std::size_t stored = 0;
+            scan(p.instructions, 0, seen, deepest, stored);
+            runToEnd(p);
+            completes = completes && p.finished && p.currentLine == p.totalLines;
+        }
+        check(inRange, "generated length is between min-ins and max-ins");
+        check(completes, "generated programs run to completion");
+        check(seen.size() == 6, "generated programs use all 6 instruction types");
+        check(deepest == 3, "generated FORs nest up to 3 levels");
+
+        Process one;
+        one.generateInstructions(1, 1);
+        check(one.totalLines == 1, "min-ins = max-ins = 1 gives exactly one line");
+
+        Process swapped;
+        swapped.generateInstructions(200, 100);
+        check(swapped.totalLines >= 100 && swapped.totalLines <= 200,
+              "min-ins above max-ins is still handled");
+
+        Process huge;
+        huge.generateInstructions(Config::U32_CEIL, Config::U32_CEIL);
+        std::size_t stored = 0;
+        scan(huge.instructions, 0, seen, deepest, stored);
+        check(huge.totalLines == Config::U32_CEIL && stored < 10000,
+              "2^32 lines fit in a small stored program");
+    }
+
+    // The Scheduler gives each process a real program sized from config
+    {
+    std::ostringstream out;
+
+        Config cfg;
+        cfg.minIns = 30;
+        cfg.maxIns = 40;
+
+        Scheduler sched(cfg, out);
+
+    // initialize scheduler before creating process
+    sched.initialize();
+    bool created = sched.createProcess("p01");
+    Process p;
+    bool found = sched.getProcessSnapshot("p01", p);
+
+    check(created && found && p.totalLines >= 30 && p.totalLines <= 40,
+          "createProcess generates instructions from min-ins and max-ins");
+    sched.shutdown();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runs the real CPU thread, so these wait on real ticks.
+static void test_spec_output() {
+    std::cout << "[spec output]\n";
+
+    // process-smi swaps the line counts for Finished! once the process is done
+    {
+        std::ostringstream out;
+        Config cfg;
+        Console console(out);
+        Scheduler sched(cfg, out);
+        CommandInterpreter interp(cfg, console, sched, out);
+        interp.handle("initialize");
+        cfg.minIns = cfg.maxIns = 1;
+        interp.handle("screen -s short");
+
+        Process p;
+        for (int i = 0; i < 60 && !(sched.getProcessSnapshot("short", p) && p.finished); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+        out.str("");
+        interp.handle("process-smi");
+        check(contains(out.str(), "\nFinished!\n") && !contains(out.str(), "Current instruction line"),
+              "process-smi prints Finished! in place of the line counts");
+
+        interp.handle("exit");
+        out.str("");
+        interp.handle("screen-ls");
+        check(contains(out.str(), "CPU utilization:"), "screen-ls works like screen -ls");
+    }
+
+    // A full queue on RR with quantum 1, where every core is released every tick
+    {
+        std::ostringstream out;
+        Config cfg;
+        cfg.quantumCycles = 1;
+        cfg.minIns = cfg.maxIns = 2000;
+        Console console(out);
+        Scheduler sched(cfg, out);
+        console.setScheduler(&sched);
+        sched.initialize();
+        for (int i = 0; i < 40; ++i) sched.createProcess("w" + std::to_string(i));
+        sched.start();
+
+        out.str("");
+        std::this_thread::sleep_for(std::chrono::milliseconds(350));
+
+        bool alwaysFull = true;
+        for (int i = 0; i < 5; ++i) {
+            int onCore = 0;
+            for (const Scheduler::ProcessInfo& row : sched.listProcesses())
+                if (row.core >= 0) ++onCore;
+            alwaysFull = alwaysFull && onCore == cfg.numCpu;
+            std::this_thread::sleep_for(std::chrono::milliseconds(130));
+        }
+        check(alwaysFull, "all cores read as busy between ticks while the queue is full");
+        check(sched.listProcesses().size() > 1 && out.str().empty(),
+              "scheduler-start generates processes without printing to the console");
+
+        console.printScreenLs();
+        check(contains(out.str(), "CPU utilization: 100%") && contains(out.str(), "Core: 0"),
+              "screen -ls shows full utilization and running processes under a full queue");
+    }
+}
+
+// ---------------------------------------------------------------------------
+int main() {
+    std::cout << "Running CSOPESY interpreter + config + process tests...\n";
+    test_parse();
+    test_gate_and_dispatch();
+    test_config();
+    test_process();
+    test_alternating();
+    test_spec_output();
+
+    std::cout << "----------------------------------------\n";
+    std::cout << g_checks - g_failures << "/" << g_checks << " checks passed.\n";
+    if (g_failures == 0) {
+        std::cout << "ALL TESTS PASSED\n";
+        return 0;
+    }
+    std::cout << g_failures << " CHECK(S) FAILED\n";
+    return 1;
+}
