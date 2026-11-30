@@ -344,7 +344,7 @@ void Scheduler::executeCore(Core& core) {
     }
     else {
         std::size_t previousLine = process.currentLine;
-        process.executeNext(core.id);
+        process.executeNext(core.id, memory.get());
 
         if (process.currentLine > previousLine) {
             managed.delayRemaining = cfg.delaysPerExec;
@@ -416,6 +416,8 @@ bool Scheduler::addProcess(const std::string& name, uint32_t memSize,
     ManagedProcess managed;
 
     managed.process.name = name;
+    managed.process.pid = nextPid++;
+    managed.process.memSize = memSize != 0 ? memSize : rollMemSize();
     if (!program.empty()) {
         if (!managed.process.setInstructions(std::move(program))) {return false;}
     } else if (cfg.alternatingPrintAdd) {
@@ -423,8 +425,6 @@ bool Scheduler::addProcess(const std::string& name, uint32_t memSize,
     } else {
         managed.process.generateInstructions(cfg.minIns, cfg.maxIns);
     }
-    managed.process.pid = nextPid++;
-    managed.process.memSize = memSize != 0 ? memSize : rollMemSize();
     memory->allocate(managed.process.pid, managed.process.memSize);
 
     managed.state = ProcessState::READY;

@@ -308,7 +308,9 @@ static void test_alternating() {
         Process p;
         p.name = "proc-01";
         p.generateAlternating(lines, lines);
-        check(p.variables.count("x") == 1 && p.variables["x"] == 0, "x starts at 0 in the symbol table");
+        uint16_t xVal = 999;
+        check(p.hasSymbol("x") && p.readSymbol("x", xVal) && xVal == 0,
+              "x starts at 0 in the symbol table");
         check(p.totalLines == lines, "program has the requested number of lines");
 
         runToEnd(p);
@@ -364,14 +366,19 @@ static void test_process() {
             I::Add("a", "a", "a"),
             I::Print()});
         for (int i = 0; i < 8; ++i) p.executeNext(0);
-        check(p.variables["a"] == 20, "ADD can overwrite its own source");
-        check(p.variables["b"] == 15, "ADD adds a variable and a literal");
-        check(p.variables["c"] == 5, "SUBTRACT subtracts two variables");
-        check(p.variables["d"] == 1 && p.variables.count("ghost") == 1
-                  && p.variables["ghost"] == 0, "undeclared variable auto-declared as 0");
-        check(p.variables["high"] == 65535, "ADD clamps at 65535");
-        check(p.variables["low"] == 0, "SUBTRACT clamps at 0");
-        check(p.variables["big"] == 65535, "DECLARE clamps at 65535");
+        auto getVar = [&](const std::string& name) {
+            uint16_t v = 0;
+            p.readSymbol(name, v);
+            return v;
+        };
+        check(getVar("a") == 20, "ADD can overwrite its own source");
+        check(getVar("b") == 15, "ADD adds a variable and a literal");
+        check(getVar("c") == 5, "SUBTRACT subtracts two variables");
+        check(getVar("d") == 1 && p.hasSymbol("ghost")
+                  && getVar("ghost") == 0, "undeclared variable auto-declared as 0");
+        check(getVar("high") == 65535, "ADD clamps at 65535");
+        check(getVar("low") == 0, "SUBTRACT clamps at 0");
+        check(getVar("big") == 65535, "DECLARE clamps at 65535");
     }
 
     // SLEEP: no execution until woken; a process cannot finish while asleep
@@ -430,14 +437,94 @@ static void test_process() {
         check(copy.finished && copy.logs.size() == 6, "copied process continues correctly");
     }
 
-    // Finishing frees instructions and variables but keeps what process-smi shows
+    // Finishing frees instructions and symbol table but keeps what process-smi shows
     {
         Process p;
         p.setInstructions({I::Declare("x", 1), I::Print()});
         runToEnd(p);
-        check(p.instructions.empty() && p.variables.empty(),
-              "instructions and variables released on finish");
+        check(p.instructions.empty() && p.symbolCount() == 0,
+              "instructions and symbol table released on finish");
         check(p.logs.size() == 1 && p.totalLines == 2, "logs and line counts kept on finish");
+    }
+
+    // Symbol table limit: up to 32 variables (bytes 0..63), DECLARE past 32 is skipped
+    {
+        std::vector<Instruction> prog;
+        for (int i = 0; i < 32; ++i)
+            prog.push_back(I::Declare("v" + std::to_string(i), i + 1));
+        prog.push_back(I::Declare("v32", 99));
+        prog.push_back(I::Print());   // keep unfinished before last line
+
+        Process p;
+        p.setInstructions(std::move(prog));
+        for (int i = 0; i < 33; ++i) p.executeNext(0);
+        uint16_t first = 0, last = 0;
+        check(p.symbolCount() == 32 && !p.hasSymbol("v32"),
+              "DECLARE past 32 variables is skipped");
+        check(p.readSymbol("v0", first) && first == 1 &&
+              p.readSymbol("v31", last) && last == 32,
+              "first 32 variables remain intact");
+    }
+
+    // MemoryManager integration: symbol table in bytes 0..63, READ/WRITE, page-fault retry,
+    // and access violation crash recording
+    {
+        const std::string store = "test_proc_mem_store.txt";
+        MemoryManager mm(4096, 64, store);
+
+        // Spec sample: DECLARE varA 10; DECLARE varB 5; ADD varA varA varB;
+        //              WRITE 0x500 varA; READ varC 0x500; PRINT("Result: " + varC)
+        Process p;
+        p.name = "proc_mem";
+        p.pid = 1;
+        p.memSize = 2048;
+        mm.allocate(p.pid, p.memSize);
+        p.setInstructions({
+            I::Declare("varA", 10),
+            I::Declare("varB", 5),
+            I::Add("varA", "varA", "varB"),
+            I::Write(0x500, "varA"),
+            I::Read("varC", 0x500),
+            I::Print("Result: ", "varC")
+        });
+
+        // First DECLARE touches page 0 (symbol table) -> page fault, PC must not advance
+        p.executeNext(0, &mm);
+        check(p.currentLine == 0 && !p.hasSymbol("varA"),
+              "page fault on symbol table does not advance PC");
+
+        // Retry DECLARE -> page 0 is now loaded, executes line 0
+        p.executeNext(0, &mm);
+        check(p.currentLine == 1 && p.hasSymbol("varA"),
+              "DECLARE succeeds after page fault retry");
+
+        // Finish the rest (WRITE 0x500 will also page-fault once on page 0x500/64)
+        std::size_t ticks = 0;
+        for (int guard = 0; guard < 100 && !p.finished; ++guard) {
+            p.executeNext(0, &mm);
+            ++ticks;
+        }
+        check(p.finished && !p.crashed && ticks > 5,
+              "program with page faults completes without crashing");
+        check(p.logs.size() == 1 && contains(p.logs[0], "\"Result: 15\""),
+              "WRITE then READ round-trips uint16 through MemoryManager");
+        mm.release(p.pid);
+
+        // Access violation: READ/WRITE out of bounds crashes process and records time + addr
+        Process bad;
+        bad.name = "bad_proc";
+        bad.pid = 2;
+        bad.memSize = 256;
+        mm.allocate(bad.pid, bad.memSize);
+        bad.setInstructions({I::Write(0x500, 42), I::Print()});
+        bad.executeNext(0, &mm);
+        const std::regex hhmmss(R"(^\d{2}:\d{2}:\d{2}$)");
+        check(bad.crashed && bad.finished && bad.crashAddress == 0x500 &&
+              std::regex_match(bad.crashTime, hhmmss),
+              "access violation marks crashed/finished with HH:MM:SS and address");
+        check(bad.logs.empty(), "crashed process does not execute later instructions");
+        mm.release(bad.pid);
+        std::remove(store.c_str());
     }
 
     // Random programs: right length, valid nesting, all types, run to completion
@@ -448,6 +535,7 @@ static void test_process() {
         for (int i = 0; i < 30; ++i) {
             Process p;
             p.name = "gen";
+            p.memSize = 256;
             p.generateInstructions(1000, 2000);
             inRange = inRange && p.totalLines >= 1000 && p.totalLines <= 2000;
             std::size_t stored = 0;
@@ -457,7 +545,7 @@ static void test_process() {
         }
         check(inRange, "generated length is between min-ins and max-ins");
         check(completes, "generated programs run to completion");
-        check(seen.size() == 6, "generated programs use all 6 instruction types");
+        check(seen.size() == 8, "generated programs use all 8 instruction types");
         check(deepest == 3, "generated FORs nest up to 3 levels");
 
         Process one;
