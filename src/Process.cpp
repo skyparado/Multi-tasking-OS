@@ -3,9 +3,13 @@
 // ============================================================================
 #include "Process.h"
 #include "Console.h"
+#include "MemoryManager.h"
 
 #include <algorithm>
+#include <ctime>
+#include <iomanip>
 #include <random>
+#include <sstream>
 #include <utility>
 
 namespace {
@@ -38,18 +42,44 @@ Operand randomOperand() {
     return pick(0, 1) ? Operand(randomVar()) : Operand(randomValue());
 }
 
-Instruction randomInstruction() {
-    switch (pick(0, 4)) {
+// Khyle: picks a valid 2-byte aligned address within the process's memory space.
+uint32_t randomAddress(uint32_t memSize) {
+    if (memSize > Process::SYMBOL_TABLE_BYTES) {
+        const uint64_t slots = (memSize - Process::SYMBOL_TABLE_BYTES) / 2;
+        return static_cast<uint32_t>(Process::SYMBOL_TABLE_BYTES + 2 * pick(0, slots - 1));
+    }
+    return static_cast<uint32_t>(2 * pick(0, Process::MAX_SYMBOLS - 1));
+}
+
+// Khyle: generates a random instruction including READ and WRITE with valid addresses.
+Instruction randomInstruction(uint32_t memSize) {
+    switch (pick(0, 6)) {
         case 0:  return Instruction::Declare(randomVar(), randomValue());
         case 1:  return Instruction::Add(randomVar(), randomOperand(), randomOperand());
         case 2:  return Instruction::Subtract(randomVar(), randomOperand(), randomOperand());
         case 3:  return Instruction::Sleep(static_cast<uint8_t>(pick(1, MAX_RANDOM_SLEEP)));
+        case 4:  return Instruction::Read(randomVar(), randomAddress(memSize));
+        case 5:  return Instruction::Write(randomAddress(memSize), randomOperand());
         default: return Instruction::Print();
     }
 }
 
+// Khyle: formats the current local time as HH:MM:SS for crashTime reporting.
+std::string crashTimestamp() {
+    const std::time_t now = std::time(nullptr);
+    std::tm localTime{};
+#ifdef _WIN32
+    localtime_s(&localTime, &now);
+#else
+    localtime_r(&now, &localTime);
+#endif
+    std::ostringstream result;
+    result << std::put_time(&localTime, "%H:%M:%S");
+    return result.str();
+}
+
 // Append instructions that execute exactly `lines` lines.
-void generateBlock(std::vector<Instruction>& block, uint64_t lines, int depth) {
+void generateBlock(std::vector<Instruction>& block, uint64_t lines, int depth, uint32_t memSize) {
     while (lines > 0) {
         const bool huge = lines > MAX_STORED_LINES;
         if (depth < MAX_FOR_DEPTH && lines >= 2 && (huge || pick(0, 5) == 0)) {
@@ -58,11 +88,11 @@ void generateBlock(std::vector<Instruction>& block, uint64_t lines, int depth) {
             const uint64_t repeats = huge ? lines / bodyLines
                                           : pick(2, std::min<uint64_t>(lines / bodyLines, 5));
             std::vector<Instruction> body;
-            generateBlock(body, bodyLines, depth + 1);
+            generateBlock(body, bodyLines, depth + 1, memSize);
             block.push_back(Instruction::For(std::move(body), repeats));
             lines -= bodyLines * repeats;
         } else {
-            block.push_back(randomInstruction());
+            block.push_back(randomInstruction(memSize));
             --lines;
         }
     }
@@ -147,6 +177,7 @@ Instruction Instruction::Read(const std::string& var, uint32_t address) {
     Instruction ins;
     ins.type = InstructionType::READ;
     ins.var = var;
+    ins.address = address;
     ins.a.value = address;
     return ins;
 }
@@ -154,6 +185,7 @@ Instruction Instruction::Read(const std::string& var, uint32_t address) {
 Instruction Instruction::Write(uint32_t address, Operand value) {
     Instruction ins;
     ins.type = InstructionType::WRITE;
+    ins.address = address;
     ins.a.value = address;
     ins.b = std::move(value);
     return ins;
@@ -164,9 +196,14 @@ bool Process::setInstructions(std::vector<Instruction> program) {
     if (forDepth(program) > MAX_FOR_DEPTH) return false;
     instructions = std::move(program);
     frames = {Frame{0, 1}};
+    symbolOffsets.clear();
+    localSymbols.fill(0);
     currentLine = 0;
     totalLines = static_cast<std::size_t>(countLines(instructions));
     finished = false;
+    crashed = false;
+    crashTime.clear();
+    crashAddress = 0;
     sleepTicks = 0;
     finishIfDone();
     return true;
@@ -175,7 +212,7 @@ bool Process::setInstructions(std::vector<Instruction> program) {
 void Process::generateInstructions(uint64_t minIns, uint64_t maxIns) {
     const auto range = std::minmax(minIns, maxIns);
     std::vector<Instruction> program;
-    generateBlock(program, pick(range.first, range.second), 0);
+    generateBlock(program, pick(range.first, range.second), 0, memSize);
     setInstructions(std::move(program));
 }
 
@@ -192,8 +229,9 @@ void Process::generateAlternating(uint64_t minIns, uint64_t maxIns) {
     for (Instruction& ins : alternatingLines(lines % MAX_STORED_LINES))
         program.push_back(std::move(ins));
 
-    variables["x"] = 0;
     setInstructions(std::move(program));
+    symbolOffsets["x"] = 0;
+    localSymbols[0] = 0;
 }
 
 // ----------------------------------------------------------------------------
@@ -206,7 +244,8 @@ const std::vector<Instruction>& Process::currentBlock() const {
     return *block;
 }
 
-void Process::executeNext(int core) {
+// Khyle: executes the next instruction, keeping PC unchanged on page faults and crashing on access violations.
+void Process::executeNext(int core, MemoryManager* memory) {
     if (finished || sleepTicks > 0) return;
 
     while (!frames.empty()) {
@@ -226,7 +265,23 @@ void Process::executeNext(int core) {
             continue;
         }
 
-        run(ins, core);
+        try {
+            if (!run(ins, core, memory)) {
+                --top.pc;                       // page fault: retry same instruction next tick
+                return;
+            }
+        } catch (const AccessViolation& e) {
+            crashed = true;
+            finished = true;
+            crashTime = crashTimestamp();
+            crashAddress = e.address;
+            std::vector<Instruction>().swap(instructions);
+            frames.clear();
+            symbolOffsets.clear();
+            localSymbols.fill(0);
+            return;
+        }
+
         ++currentLine;
         finishIfDone();
         return;
@@ -238,43 +293,126 @@ void Process::tickSleep() {
     if (sleepTicks > 0 && --sleepTicks == 0) finishIfDone();
 }
 
-// operator[] is what auto-declares an undeclared variable as 0.
-long long Process::read(const Operand& operand) {
-    return operand.var.empty() ? operand.value : variables[operand.var];
+// Khyle: reads a declared symbol's uint16 value from MemoryManager or local fallback storage.
+bool Process::readSymbol(const std::string& var, uint16_t& value, MemoryManager* memory) const {
+    auto it = symbolOffsets.find(var);
+    if (it == symbolOffsets.end()) return false;
+    if (memory != nullptr) return memory->readU16(pid, it->second, value);
+    value = localSymbols[it->second / 2];
+    return true;
 }
 
-void Process::run(const Instruction& ins, int core) {
+// Khyle: reads a variable from the 64-byte symbol table, auto-declaring as 0 if room remains.
+bool Process::readVar(const std::string& var, uint16_t& value, MemoryManager* memory) {
+    auto it = symbolOffsets.find(var);
+    if (it != symbolOffsets.end()) {
+        if (memory != nullptr) return memory->readU16(pid, it->second, value);
+        value = localSymbols[it->second / 2];
+        return true;
+    }
+
+    // Auto-declare as 0 if the symbol table still has room (up to 32 variables).
+    if (symbolOffsets.size() >= MAX_SYMBOLS) {
+        value = 0;
+        return true;
+    }
+    const uint32_t offset = static_cast<uint32_t>(symbolOffsets.size() * 2);
+    if (memory != nullptr) {
+        if (!memory->writeU16(pid, offset, 0)) return false;
+    } else {
+        localSymbols[offset / 2] = 0;
+    }
+    symbolOffsets[var] = offset;
+    value = 0;
+    return true;
+}
+
+// Khyle: writes a uint16 value to the 64-byte symbol table, skipping new variables past 32.
+bool Process::writeVar(const std::string& var, uint16_t value, MemoryManager* memory) {
+    auto it = symbolOffsets.find(var);
+    if (it != symbolOffsets.end()) {
+        if (memory != nullptr) return memory->writeU16(pid, it->second, value);
+        localSymbols[it->second / 2] = value;
+        return true;
+    }
+
+    // Skip any new variable past the 32-variable (64-byte) symbol table limit.
+    if (symbolOffsets.size() >= MAX_SYMBOLS) return true;
+
+    const uint32_t offset = static_cast<uint32_t>(symbolOffsets.size() * 2);
+    if (memory != nullptr) {
+        if (!memory->writeU16(pid, offset, value)) return false;
+    } else {
+        localSymbols[offset / 2] = value;
+    }
+    symbolOffsets[var] = offset;
+    return true;
+}
+
+// Khyle: resolves an operand literal or variable value (renamed from read to avoid clashing with READ).
+bool Process::readOperand(const Operand& operand, long long& value, MemoryManager* memory) {
+    if (operand.var.empty()) {
+        value = operand.value;
+        return true;
+    }
+    uint16_t v = 0;
+    if (!readVar(operand.var, v, memory)) return false;
+    value = v;
+    return true;
+}
+
+// Khyle: executes a single instruction including READ/WRITE, returning false on a page fault.
+bool Process::run(const Instruction& ins, int core, MemoryManager* memory) {
     switch (ins.type) {
         case InstructionType::PRINT: {
             // PRINT(varC) prints just the value; only a bare PRINT() gets the default text.
             std::string text = ins.msg.empty() && ins.var.empty()
                              ? "Hello world from " + name + "!" : ins.msg;
-            if (!ins.var.empty()) text += std::to_string(variables[ins.var]);
+            if (!ins.var.empty()) {
+                uint16_t v = 0;
+                if (!readVar(ins.var, v, memory)) return false;
+                text += std::to_string(v);
+            }
             logs.push_back("(" + timestamp() + ") Core:" + std::to_string(core)
                            + " \"" + text + "\"");
-            break;
+            return true;
         }
-        case InstructionType::DECLARE:
-            variables[ins.var] = clampU16(read(ins.a));
-            break;
-        case InstructionType::ADD:
-            variables[ins.var] = clampU16(read(ins.a) + read(ins.b));
-            break;
-        case InstructionType::SUBTRACT:
-            variables[ins.var] = clampU16(read(ins.a) - read(ins.b));
-            break;
+        case InstructionType::DECLARE: {
+            long long a = 0;
+            if (!readOperand(ins.a, a, memory)) return false;
+            return writeVar(ins.var, clampU16(a), memory);
+        }
+        case InstructionType::ADD: {
+            long long a = 0, b = 0;
+            if (!readOperand(ins.a, a, memory)) return false;
+            if (!readOperand(ins.b, b, memory)) return false;
+            return writeVar(ins.var, clampU16(a + b), memory);
+        }
+        case InstructionType::SUBTRACT: {
+            long long a = 0, b = 0;
+            if (!readOperand(ins.a, a, memory)) return false;
+            if (!readOperand(ins.b, b, memory)) return false;
+            return writeVar(ins.var, clampU16(a - b), memory);
+        }
         case InstructionType::SLEEP:
             sleepTicks = ins.ticks;
-            break;
+            return true;
         case InstructionType::FOR:              // handled by executeNext
-            break;
-        // ponytail: READ/WRITE run through the MemoryManager (page faults, access
-        // violations); that hookup belongs to the Process/Scheduler memory work.
-        // Until then they take a tick and do nothing.
-        case InstructionType::READ:
-        case InstructionType::WRITE:
-            break;
+            return true;
+        case InstructionType::READ: {
+            uint16_t val = 0;
+            if (memory != nullptr && !memory->readU16(pid, ins.address, val)) return false;
+            return writeVar(ins.var, val, memory);
+        }
+        case InstructionType::WRITE: {
+            long long val = 0;
+            if (!readOperand(ins.b, val, memory)) return false;
+            if (memory != nullptr && !memory->writeU16(pid, ins.address, clampU16(val)))
+                return false;
+            return true;
+        }
     }
+    return true;
 }
 
 // Spec: variables stay in memory until the process finishes. The instructions go
@@ -285,5 +423,6 @@ void Process::finishIfDone() {
     finished = true;
     std::vector<Instruction>().swap(instructions);
     frames.clear();
-    variables.clear();
+    symbolOffsets.clear();
+    localSymbols.fill(0);
 }

@@ -11,11 +11,14 @@
 // knows what running the next line does. It takes no locks: if the Scheduler
 // runs on its own thread, it must guard these calls and the Console's reads.
 // ============================================================================
+#include <array>
 #include <string>
 #include <cstdint>
 #include <cstddef>
 #include <map>
 #include <vector>
+
+class MemoryManager;
 
 enum class InstructionType { PRINT, DECLARE, ADD, SUBTRACT, SLEEP, FOR, READ, WRITE };
 
@@ -31,9 +34,10 @@ struct Operand {
 
 struct Instruction {
     InstructionType type = InstructionType::PRINT;
-    std::string var;                // DECLARE/ADD/SUBTRACT target; PRINT's variable
+    std::string var;                // DECLARE/ADD/SUBTRACT/READ target; PRINT's variable
     std::string msg;                // PRINT text; empty means the default message
     Operand     a, b;               // sources (DECLARE only uses a)
+    uint32_t    address = 0;        // READ/WRITE target memory address
     uint8_t     ticks = 0;          // SLEEP duration
     uint64_t    repeats = 0;        // FOR iterations
     std::vector<Instruction> body;  // FOR instructions
@@ -44,12 +48,17 @@ struct Instruction {
     static Instruction Subtract(const std::string& var, Operand a, Operand b);
     static Instruction Sleep(uint8_t ticks);
     static Instruction For(std::vector<Instruction> body, uint64_t repeats);
-    // MO2. READ: var <- uint16 at address a.value. WRITE: uint16 at a.value <- b.
+    // MO2. READ: var <- uint16 at address. WRITE: uint16 at address <- value.
     static Instruction Read(const std::string& var, uint32_t address);
     static Instruction Write(uint32_t address, Operand value);
 };
 
 struct Process {
+    // Symbol table lives in bytes 0..63 of the process's memory: 2 bytes per
+    // variable, up to 32 variables.
+    static constexpr std::size_t MAX_SYMBOLS = 32;
+    static constexpr uint32_t SYMBOL_TABLE_BYTES = 64;
+
     std::string name;
     int         pid      = 0;
     bool        finished = false;
@@ -57,10 +66,10 @@ struct Process {
     std::size_t totalLines = 0;     // lines to execute; a FOR counts body * repeats
     std::vector<std::string> logs;  // formatted PRINT output
     std::vector<Instruction> instructions;
-    std::map<std::string, uint16_t> variables;
+    std::map<std::string, uint32_t> symbolOffsets;   // var -> byte offset in [0, 62]
     uint8_t     sleepTicks = 0;     // > 0: asleep, the Scheduler must free its core
 
-    // MO2 memory. On an access violation, whoever runs READ/WRITE sets crashed,
+    // MO2 memory. On an access violation, running READ/WRITE sets crashed,
     // finished, crashTime ("HH:MM:SS") and crashAddress; screen -r reports them.
     uint32_t    memSize = 0;        // bytes, a power of 2 in [64, 65536]
     bool        crashed = false;
@@ -78,11 +87,18 @@ struct Process {
     void generateAlternating(uint64_t minIns, uint64_t maxIns);
 
     // Execute the next line on `core`: call once per CPU tick the process runs.
-    // Does nothing while the process is asleep or finished.
-    void executeNext(int core);
+    // Does nothing while the process is asleep or finished. If a memory access
+    // page-faults, the PC is not advanced so the instruction retries next tick.
+    void executeNext(int core, MemoryManager* memory = nullptr);
 
     // Count one CPU tick of sleep: call once per tick while sleepTicks > 0.
     void tickSleep();
+
+    // Symbol-table inspection helpers (primarily for tests).
+    bool hasSymbol(const std::string& var) const { return symbolOffsets.count(var) > 0; }
+    std::size_t symbolCount() const { return symbolOffsets.size(); }
+    bool readSymbol(const std::string& var, uint16_t& value,
+                    MemoryManager* memory = nullptr) const;
 
     // uint16 variables are clamped between 0 and 65535 (see spec). Helper kept
     // here because clamping is the Process module's responsibility.
@@ -99,9 +115,12 @@ private:
         uint64_t    repeatsLeft;    // iterations left, counting the current one
     };
     std::vector<Frame> frames;
+    std::array<uint16_t, MAX_SYMBOLS> localSymbols{};   // fallback when memory == nullptr
 
     const std::vector<Instruction>& currentBlock() const;
-    long long read(const Operand& operand);
-    void run(const Instruction& ins, int core);
+    bool readVar(const std::string& var, uint16_t& value, MemoryManager* memory);
+    bool writeVar(const std::string& var, uint16_t value, MemoryManager* memory);
+    bool readOperand(const Operand& operand, long long& value, MemoryManager* memory);
+    bool run(const Instruction& ins, int core, MemoryManager* memory);
     void finishIfDone();
 };
