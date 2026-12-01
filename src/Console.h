@@ -28,6 +28,9 @@ public:
     bool isInProcessScreen() const;
     std::string prompt() const;
 
+    void printMemorySmi();  // (CPU %, memory used/total, memory %, memory per process) 
+    void printVmstat();     // (memory, CPU ticks, pages paged in/out)
+
 private:
     std::ostream& out;
     const Scheduler* scheduler = nullptr;

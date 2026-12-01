@@ -95,6 +95,7 @@ private:
         ProcessState state = ProcessState::READY;
         uint64_t delayRemaining = 0; // busy-wait cycles
         std::string created;         // timestamp() at creation
+        bool memoryAllocated = false; //for allocating memory only when process gets a core
     };
 
     //config and output

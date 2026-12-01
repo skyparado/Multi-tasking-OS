@@ -271,6 +271,7 @@ void Scheduler::runOneCpuCycle() {
         if (managed.process.finished) {
             managed.state = ProcessState::FINISHED;
             memory->release(managed.process.pid);
+            managed.memoryAllocated = false; //update memory allocation status
         }
     }
 
@@ -308,7 +309,22 @@ void Scheduler::assignReadyProcesses() {
             }
 
             ManagedProcess& managed = it->second;
-            if (managed.state != ProcessState::READY) {continue;}
+            if (managed.state != ProcessState::READY) {
+                continue;
+            }
+
+            //allocate memory only when process gets a core
+            if (!managed.memoryAllocated) {
+                if (!memory->allocate(managed.process.pid,managed.process.memSize)) {
+                    managed.state = ProcessState::FINISHED;
+                    managed.process.finished = true;
+                    logMessage("Memory allocation failed for process: " + name);
+                    continue;
+                }
+
+                managed.memoryAllocated = true;
+            }
+
             managed.state = ProcessState::RUNNING;
 
             core.processName = name;
@@ -335,38 +351,48 @@ void Scheduler::executeCore(Core& core) {
         return;
     }
 
-    //cpu cycle takes one quantum cycle
     core.quantumUsed++;
 
-    //process waits before next instruction (busy-wait)
+    //process waits before executing next instruction
     if (managed.delayRemaining > 0) {
         managed.delayRemaining--;
     }
     else {
         std::size_t previousLine = process.currentLine;
+
         process.executeNext(core.id, memory.get());
 
-        if (process.currentLine > previousLine) {
+        //flags for instruction and page fault
+        bool instructionCompleted = process.currentLine > previousLine;
+        bool pageFaulted = !instructionCompleted && !process.finished && process.sleepTicks == 0;
+
+        if (instructionCompleted) {
             managed.delayRemaining = cfg.delaysPerExec;
+        }
+
+        //page fault, retain core and retry
+        if (pageFaulted) {
+            return;
         }
     }
 
     //process is done
     if (process.finished) {
         managed.state = ProcessState::FINISHED;
-        memory->release(process.pid);   // finished or crashed: free its frames
+        memory->release(process.pid);
+        managed.memoryAllocated = false;
         releaseCore(core);
         return;
     }
 
-    //sleep instruction releases the core
+    //sleep instruction releases core
     if (process.sleepTicks > 0) {
         managed.state = ProcessState::SLEEPING;
         releaseCore(core);
         return;
     }
 
-    //round robin
+    //rr sched
     if (cfg.scheduler == "rr" &&
         core.quantumUsed >= cfg.quantumCycles) {
 
@@ -376,6 +402,7 @@ void Scheduler::executeCore(Core& core) {
         releaseCore(core);
     }
 }
+
 
 void Scheduler::releaseCore(Core& core) {
     core.processName.clear();
@@ -416,8 +443,14 @@ bool Scheduler::addProcess(const std::string& name, uint32_t memSize,
     ManagedProcess managed;
 
     managed.process.name = name;
-    managed.process.pid = nextPid++;
+    managed.process.pid = nextPid;
     managed.process.memSize = memSize != 0 ? memSize : rollMemSize();
+
+    //process isnt created if memory size is invalid
+    if (!MemoryManager::isValidMemSize(managed.process.memSize)) {
+        return false;
+    }
+
     if (!program.empty()) {
         if (!managed.process.setInstructions(std::move(program))) {return false;}
     } else if (cfg.alternatingPrintAdd) {
@@ -425,12 +458,12 @@ bool Scheduler::addProcess(const std::string& name, uint32_t memSize,
     } else {
         managed.process.generateInstructions(cfg.minIns, cfg.maxIns);
     }
-    memory->allocate(managed.process.pid, managed.process.memSize);
 
     managed.state = ProcessState::READY;
     managed.delayRemaining = 0;
     managed.created = timestamp();
 
+    nextPid++;
     processes.emplace(name, std::move(managed));
     readyQueue.push_back(name);
     return true;
