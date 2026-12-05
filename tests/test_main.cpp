@@ -70,6 +70,11 @@ static void test_parse() {
     auto e = CI::parse("process-smi");
     check(e.command == "process-smi" && e.flag.empty(),
           "'process-smi' recognized as a bare command");
+
+    auto f = CI::parse("initialize\r");
+    auto g = CI::parse("screen -s p 256\r");
+    check(f.command == "initialize" && g.argument == "p 256",
+          "a trailing \\r from Windows line endings is ignored");
 }
 
 // ---------------------------------------------------------------------------

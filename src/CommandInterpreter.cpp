@@ -238,9 +238,10 @@ std::string unquoteInstructions(std::string s) {
 
 // Next whitespace-separated token of `s` from `pos`; advances pos past it.
 std::string nextToken(const std::string& s, std::size_t& pos) {
-    const std::size_t a = s.find_first_not_of(" \t", pos);
+    // \r too: input piped with Windows line endings leaves one on the last word.
+    const std::size_t a = s.find_first_not_of(" \t\r\n", pos);
     if (a == std::string::npos) { pos = s.size(); return ""; }
-    std::size_t b = s.find_first_of(" \t", a);
+    std::size_t b = s.find_first_of(" \t\r\n", a);
     if (b == std::string::npos) b = s.size();
     pos = b;
     return s.substr(a, b - a);
