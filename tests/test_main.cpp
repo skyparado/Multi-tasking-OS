@@ -675,12 +675,18 @@ static void test_mo2_interpreter() {
               c.minMemPerProc == 256 && c.maxMemPerProc == 512, "memory keys read");
 
         path = writeTemp("test_cfg_mem.txt",
-            "max-overall-mem 1000\nmem-per-frame 32\nmin-mem-per-proc 131072\nmax-mem-per-proc abc\n");
+            "max-overall-mem 1000\nmem-per-frame 48\nmin-mem-per-proc 131072\nmax-mem-per-proc abc\n");
         c = Config::loadFromFile(path, log);
         check(c.maxOverallMem == 16384 && c.memPerFrame == 64 &&
               c.minMemPerProc == 4096 && c.maxMemPerProc == 4096,
               "non-power-of-2 or out-of-range memory keys fall back to defaults");
         check(contains(log.str(), "power of 2"), "bad memory key is logged");
+
+        path = writeTemp("test_cfg_mem.txt",
+            "max-overall-mem 16384\nmem-per-frame 8\nmin-mem-per-proc 8\nmax-mem-per-proc 32768\n");
+        c = Config::loadFromFile(path, log);
+        check(c.memPerFrame == 8, "mem-per-frame below 64 is accepted (quiz uses 8 and 32)");
+        check(c.minMemPerProc == 4096, "min-mem-per-proc below 64 still falls back");
 
         path = writeTemp("test_cfg_mem.txt",
             "max-overall-mem 128\nmem-per-frame 1024\nmin-mem-per-proc 4096\nmax-mem-per-proc 64\n");

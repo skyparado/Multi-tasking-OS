@@ -49,11 +49,12 @@ void takeU64(const std::string& key, const std::string& tok,
     field = v;
 }
 
-void takeMem(const std::string& key, const std::string& tok, uint64_t& field, std::ostream& log) {
+void takeMem(const std::string& key, const std::string& tok, uint64_t& field, std::ostream& log,
+             uint64_t lo = 64) {
     uint64_t v = 0;
-    if (!parseU64(tok, v) || v < 64 || v > 65536 || (v & (v - 1)) != 0) {
+    if (!parseU64(tok, v) || v < lo || v > 65536 || (v & (v - 1)) != 0) {
         log << "[config] '" << key << "' value '" << tok
-            << "' is not a power of 2 in [64, 65536]; using default " << field << ".\n";
+            << "' is not a power of 2 in [" << lo << ", 65536]; using default " << field << ".\n";
         return;
     }
     field = v;
@@ -143,14 +144,16 @@ Config Config::loadFromFile(const std::string& path, std::ostream& log) {
     if (has("batch-unit-ticks"))
         takeU64("batch-unit-ticks", kv["batch-unit-ticks"], 1, 1000000, cfg.batchUnitTicks, log);
 
-    const struct { const char* key; uint64_t& field; } memKeys[] = {
-        {"max-overall-mem",  cfg.maxOverallMem},
-        {"mem-per-frame",    cfg.memPerFrame},
-        {"min-mem-per-proc", cfg.minMemPerProc},
-        {"max-mem-per-proc", cfg.maxMemPerProc},
+    // frames can be any power of 2 (the quiz uses 8 and 32); a process still
+    // needs 64+ bytes for its symbol table, so the other keys keep that floor
+    const struct { const char* key; uint64_t& field; uint64_t lo; } memKeys[] = {
+        {"max-overall-mem",  cfg.maxOverallMem, 64},
+        {"mem-per-frame",    cfg.memPerFrame,   1},
+        {"min-mem-per-proc", cfg.minMemPerProc, 64},
+        {"max-mem-per-proc", cfg.maxMemPerProc, 64},
     };
     for (const auto& m : memKeys) {
-        if (has(m.key)) takeMem(m.key, kv[m.key], m.field, log);
+        if (has(m.key)) takeMem(m.key, kv[m.key], m.field, log, m.lo);
         else log << "[config] '" << m.key << "' missing; using default " << m.field << ".\n";
     }
     if (cfg.memPerFrame > cfg.maxOverallMem) {
