@@ -1,6 +1,4 @@
-// ============================================================================
-// Config.cpp  -  Owner: Sky
-// ============================================================================
+// config.txt loading - Sky
 #include "Config.h"
 
 #include <fstream>
@@ -13,9 +11,7 @@
 
 namespace {
 
-// Strip surrounding double quotes and whitespace from a token: "rr" -> rr
 std::string unquote(std::string s) {
-    // trim whitespace
     size_t a = s.find_first_not_of(" \t\r\n");
     size_t b = s.find_last_not_of(" \t\r\n");
     if (a == std::string::npos) return "";
@@ -25,7 +21,6 @@ std::string unquote(std::string s) {
     return s;
 }
 
-// Parse an unsigned 64-bit integer. Returns false on any non-numeric input.
 bool parseU64(const std::string& tok, uint64_t& out) {
     if (tok.empty()) return false;
     for (char c : tok)
@@ -33,13 +28,11 @@ bool parseU64(const std::string& tok, uint64_t& out) {
     try {
         out = std::stoull(tok);
     } catch (...) {
-        return false;                 // overflow or bad parse
+        return false;
     }
     return true;
 }
 
-// Validate `tok` as a uint in [lo, hi]; on success assign to `field`, otherwise
-// leave `field` at its default and log why.
 void takeU64(const std::string& key, const std::string& tok,
              uint64_t lo, uint64_t hi, uint64_t& field, std::ostream& log) {
     uint64_t v = 0;
@@ -56,7 +49,6 @@ void takeU64(const std::string& key, const std::string& tok,
     field = v;
 }
 
-// Memory keys: a power of 2 in [64, 65536], else keep the default and log why.
 void takeMem(const std::string& key, const std::string& tok, uint64_t& field, std::ostream& log) {
     uint64_t v = 0;
     if (!parseU64(tok, v) || v < 64 || v > 65536 || (v & (v - 1)) != 0) {
@@ -70,7 +62,7 @@ void takeMem(const std::string& key, const std::string& tok, uint64_t& field, st
 } // namespace
 
 Config Config::loadFromFile(const std::string& path, std::ostream& log) {
-    Config cfg;  // starts at defaults
+    Config cfg;
 
     std::ifstream in(path);
     if (!in) {
@@ -79,14 +71,13 @@ Config Config::loadFromFile(const std::string& path, std::ostream& log) {
         return cfg;
     }
 
-    // Collect key -> value (value = everything after the first token on the line).
     std::map<std::string, std::string> kv;
     std::string line;
     while (std::getline(in, line)) {
         std::istringstream ls(line);
         std::string key;
-        if (!(ls >> key)) continue;             // blank line
-        if (key.empty() || key[0] == '#') continue;  // comment
+        if (!(ls >> key)) continue;
+        if (key.empty() || key[0] == '#') continue;
         std::string rest;
         std::getline(ls, rest);
         kv[key] = unquote(rest);
@@ -94,7 +85,6 @@ Config Config::loadFromFile(const std::string& path, std::ostream& log) {
 
     auto has = [&](const std::string& k) { return kv.find(k) != kv.end(); };
 
-    // --- num-cpu  [1, 128] ---
     if (has("num-cpu")) {
         uint64_t v = 0;
         if (parseU64(kv["num-cpu"], v) && v >= 1 && v <= 128) {
@@ -107,7 +97,6 @@ Config Config::loadFromFile(const std::string& path, std::ostream& log) {
         log << "[config] 'num-cpu' missing; using default " << cfg.numCpu << ".\n";
     }
 
-    // --- scheduler  {fcfs, rr} ---
     if (has("scheduler")) {
         std::string s = kv["scheduler"];
         for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -121,7 +110,6 @@ Config Config::loadFromFile(const std::string& path, std::ostream& log) {
         log << "[config] 'scheduler' missing; using default " << cfg.scheduler << ".\n";
     }
 
-    // --- cycle / instruction counts ---
     if (has("quantum-cycles"))
         takeU64("quantum-cycles", kv["quantum-cycles"], 1, U32_CEIL, cfg.quantumCycles, log);
     else
@@ -142,7 +130,7 @@ Config Config::loadFromFile(const std::string& path, std::ostream& log) {
     else
         log << "[config] 'max-ins' missing; using default " << cfg.maxIns << ".\n";
 
-    // delays-per-exec  [0, 2^32]  (accept the sample's "delay-per-exec" spelling too)
+    // the sample config spells it delay-per-exec
     std::string delayKey = has("delays-per-exec") ? "delays-per-exec"
                          : (has("delay-per-exec") ? "delay-per-exec" : "");
     if (!delayKey.empty())
@@ -150,13 +138,11 @@ Config Config::loadFromFile(const std::string& path, std::ostream& log) {
     else
         log << "[config] 'delays-per-exec' missing; using default " << cfg.delaysPerExec << ".\n";
 
-    // Optional and not in the spec's list, so a missing key is not worth a warning.
     if (has("alternating-print-add"))
         takeU64("alternating-print-add", kv["alternating-print-add"], 0, 1, cfg.alternatingPrintAdd, log);
     if (has("batch-unit-ticks"))
         takeU64("batch-unit-ticks", kv["batch-unit-ticks"], 1, 1000000, cfg.batchUnitTicks, log);
 
-    // --- MO2 memory parameters ---
     const struct { const char* key; uint64_t& field; } memKeys[] = {
         {"max-overall-mem",  cfg.maxOverallMem},
         {"mem-per-frame",    cfg.memPerFrame},
@@ -167,7 +153,6 @@ Config Config::loadFromFile(const std::string& path, std::ostream& log) {
         if (has(m.key)) takeMem(m.key, kv[m.key], m.field, log);
         else log << "[config] '" << m.key << "' missing; using default " << m.field << ".\n";
     }
-    // Physical memory must hold at least one frame (MemoryManager needs it).
     if (cfg.memPerFrame > cfg.maxOverallMem) {
         log << "[config] 'mem-per-frame' " << cfg.memPerFrame << " exceeds 'max-overall-mem' "
             << cfg.maxOverallMem << "; using " << cfg.maxOverallMem << ".\n";

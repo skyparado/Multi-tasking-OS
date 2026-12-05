@@ -1,17 +1,10 @@
 #pragma once
-// ============================================================================
-// Console  -  CSOPESY Emulator
-// Owner: Khyle  (Console UI / Display module)
-//
-// Prints the main menu, process screen, process-smi, and screen -ls, and writes
-// the report-util file. Also owns the timestamp format used for all output.
-// ============================================================================
+// Console output - Khyle
 #include <string>
 #include <iosfwd>
 
 class Scheduler;
 
-// Current time as MM/DD/YYYY HH:MM:SSAM/PM, the one format used for all output.
 std::string timestamp();
 
 class Console {
@@ -19,17 +12,17 @@ public:
     explicit Console(std::ostream& out);
 
     void setScheduler(const Scheduler* scheduler);
-    void printMainMenu();                              // CSOPESY header + prompt
-    void enterProcessScreen(const std::string& name);  // screen -s / screen -r
-    void printProcessSmi(const std::string& name);     // process-smi
-    void printScreenLs();                              // screen -ls
-    void saveReport();                                 // report-util -> csopesy-log.txt
+    void printMainMenu();
+    void enterProcessScreen(const std::string& name);
+    void printProcessSmi(const std::string& name);
+    void printScreenLs();
+    void saveReport();
     void leaveProcessScreen();
     bool isInProcessScreen() const;
     std::string prompt() const;
 
-    void printMemorySmi();  // (CPU %, memory used/total, memory %, memory per process) 
-    void printVmstat();     // (memory, CPU ticks, pages paged in/out)
+    void printMemorySmi();
+    void printVmstat();
 
 private:
     std::ostream& out;

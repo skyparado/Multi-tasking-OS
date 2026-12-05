@@ -65,12 +65,10 @@ void Console::enterProcessScreen(const std::string& name) {
     printProcessSmi(name);
 }
 
-// Layout follows the spec's process-smi mockup.
 void Console::printProcessSmi(const std::string& name) {
     const std::string processName = name.empty() ? currentProcess : name;
     Process process;
 
-    // get copy of process
     if (scheduler == nullptr ||
         !scheduler->getProcessSnapshot(processName, process)) {
 
@@ -95,7 +93,6 @@ void Console::printProcessSmi(const std::string& name) {
     }
 }
 
-//process smi stats: CPU %, memory used/total, memory %, memory per process
 void Console::printMemorySmi() {
 
     if (scheduler == nullptr) {
@@ -103,19 +100,15 @@ void Console::printMemorySmi() {
         return;
     }
 
-    //get memory and cpu stats
     const MemoryManager::Stats memory = scheduler->memoryStats();
     const Scheduler::CpuTicks cpu = scheduler->cpuTickStats();
 
-    //get core counts for cpu util
     const std::size_t totalCores = scheduler->coreCount();
     const std::size_t activeCores = scheduler->activeCoreCount();
 
-    //calculate percentages
     const double cpuUsage = totalCores == 0 ? 0.0 : (static_cast<double>(activeCores) / totalCores) * 100.0;
     const double memoryUsage = memory.totalBytes == 0 ? 0.0 :(static_cast<double>(memory.usedBytes) / memory.totalBytes) * 100.0;
 
-    //display stats
     out << "\n========== SYSTEM MEMORY STATUS ==========\n";
     out << std::fixed << std::setprecision(2);
     out << "CPU utilization: " << cpuUsage << "%\n\n";
@@ -127,8 +120,6 @@ void Console::printMemorySmi() {
 
     out << "Memory Per Process:\n";
 
-
-    //get process list and display usage per process
     const std::vector<Scheduler::ProcessInfo> processes = scheduler->listProcesses();
 
     for (const auto& process : processes) {
@@ -136,7 +127,6 @@ void Console::printMemorySmi() {
             continue;
         }
 
-        //allocated and resident mem
         out << "  " << std::left << std::setw(12) << process.name
             << "Allocated: " << std::setw(8) << process.memSize
             << " Resident: " << process.residentBytes << " bytes\n";
@@ -145,19 +135,15 @@ void Console::printMemorySmi() {
     out << "==========================================\n";
 }
 
-
-//memory, CPU ticks, pages paged in/out
 void Console::printVmstat() {
     if (scheduler == nullptr) {
         out << "Scheduler not initialized.\n";
         return;
     }
 
-    //get memory and cpu stats
     const MemoryManager::Stats memory = scheduler->memoryStats();
     const Scheduler::CpuTicks cpu = scheduler->cpuTickStats();
 
-    //display stats
     out << "\n============== VMSTAT ==============\n";
 
     out << "Memory:\n"
@@ -177,7 +163,6 @@ void Console::printVmstat() {
     out << "====================================\n";
 }
 
-
 std::string Console::screenLsText() const {
     const std::size_t cores = scheduler == nullptr ? 0 : scheduler->coreCount();
     const std::size_t used = scheduler == nullptr ? 0 : scheduler->activeCoreCount();
@@ -191,7 +176,6 @@ std::string Console::screenLsText() const {
            << "Cores available: " << cores - used << "\n\n"
            << "-------------------------------------------------------\n"
            << "Running processes:\n";
-    // Running = on a core now; queued and sleeping processes wait their turn.
     for (const auto& row : rows) {
         if (row.finished || row.core < 0) continue;
         result << std::left << std::setw(12) << row.name

@@ -1,6 +1,4 @@
-// ============================================================================
-// Process.cpp  -  Owner: Theo
-// ============================================================================
+// Process and instructions - Theo
 #include "Process.h"
 #include "Console.h"
 #include "MemoryManager.h"
@@ -16,12 +14,10 @@ namespace {
 
 const int MAX_FOR_DEPTH = 3;
 
-// Generated SLEEPs stay short so processes still finish in a demo; hand-built
-// programs can use the full uint8 range.
+// keep random sleeps short so processes actually finish
 const uint64_t MAX_RANDOM_SLEEP = 10;
 
-// Above this many lines, a program is stored as one big FOR. min-ins and max-ins
-// go up to 2^32, which would not fit in memory as individual instructions.
+// longer programs are stored as a FOR, max-ins can be 2^32
 const uint64_t MAX_STORED_LINES = 4096;
 
 uint64_t pick(uint64_t lo, uint64_t hi) {
@@ -42,7 +38,6 @@ Operand randomOperand() {
     return pick(0, 1) ? Operand(randomVar()) : Operand(randomValue());
 }
 
-// Khyle: picks a valid 2-byte aligned address within the process's memory space.
 uint32_t randomAddress(uint32_t memSize) {
     if (memSize > Process::SYMBOL_TABLE_BYTES) {
         const uint64_t slots = (memSize - Process::SYMBOL_TABLE_BYTES) / 2;
@@ -51,7 +46,6 @@ uint32_t randomAddress(uint32_t memSize) {
     return static_cast<uint32_t>(2 * pick(0, Process::MAX_SYMBOLS - 1));
 }
 
-// Khyle: generates a random instruction including READ and WRITE with valid addresses.
 Instruction randomInstruction(uint32_t memSize) {
     switch (pick(0, 6)) {
         case 0:  return Instruction::Declare(randomVar(), randomValue());
@@ -64,7 +58,6 @@ Instruction randomInstruction(uint32_t memSize) {
     }
 }
 
-// Khyle: formats the current local time as HH:MM:SS for crashTime reporting.
 std::string crashTimestamp() {
     const std::time_t now = std::time(nullptr);
     std::tm localTime{};
@@ -78,7 +71,6 @@ std::string crashTimestamp() {
     return result.str();
 }
 
-// Append instructions that execute exactly `lines` lines.
 void generateBlock(std::vector<Instruction>& block, uint64_t lines, int depth, uint32_t memSize) {
     while (lines > 0) {
         const bool huge = lines > MAX_STORED_LINES;
@@ -98,7 +90,6 @@ void generateBlock(std::vector<Instruction>& block, uint64_t lines, int depth, u
     }
 }
 
-// `lines` lines of PRINT, ADD, PRINT, ..., always starting on a PRINT.
 std::vector<Instruction> alternatingLines(uint64_t lines) {
     std::vector<Instruction> block;
     for (uint64_t i = 0; i < lines; ++i) {
@@ -116,7 +107,6 @@ int forDepth(const std::vector<Instruction>& block) {
     return deepest;
 }
 
-// A FOR takes no CPU tick itself; only the lines in its body do.
 uint64_t countLines(const std::vector<Instruction>& block) {
     uint64_t lines = 0;
     for (const Instruction& ins : block)
@@ -126,7 +116,6 @@ uint64_t countLines(const std::vector<Instruction>& block) {
 
 } // namespace
 
-// ----------------------------------------------------------------------------
 Instruction Instruction::Print(const std::string& msg, const std::string& var) {
     Instruction ins;
     ins.type = InstructionType::PRINT;
@@ -191,7 +180,6 @@ Instruction Instruction::Write(uint32_t address, Operand value) {
     return ins;
 }
 
-// ----------------------------------------------------------------------------
 bool Process::setInstructions(std::vector<Instruction> program) {
     if (forDepth(program) > MAX_FOR_DEPTH) return false;
     instructions = std::move(program);
@@ -220,8 +208,7 @@ void Process::generateAlternating(uint64_t minIns, uint64_t maxIns) {
     const auto range = std::minmax(minIns, maxIns);
     const uint64_t lines = pick(range.first, range.second);
 
-    // Long programs repeat one stored block so they fit in memory, like generateBlock.
-    // MAX_STORED_LINES is even, so the PRINT/ADD order holds across every repeat.
+    // MAX_STORED_LINES is even so PRINT/ADD stays in order across repeats
     std::vector<Instruction> program;
     if (lines >= MAX_STORED_LINES)
         program.push_back(Instruction::For(alternatingLines(MAX_STORED_LINES),
@@ -234,9 +221,7 @@ void Process::generateAlternating(uint64_t minIns, uint64_t maxIns) {
     localSymbols[0] = 0;
 }
 
-// ----------------------------------------------------------------------------
-// Frames store indices rather than pointers so a Process stays valid when the
-// Scheduler copies or moves it. frames[i + 1] runs the FOR at frames[i].pc - 1.
+// indices instead of pointers so copying a Process is safe
 const std::vector<Instruction>& Process::currentBlock() const {
     const std::vector<Instruction>* block = &instructions;
     for (std::size_t i = 0; i + 1 < frames.size(); ++i)
@@ -244,7 +229,6 @@ const std::vector<Instruction>& Process::currentBlock() const {
     return *block;
 }
 
-// Khyle: executes the next instruction, keeping PC unchanged on page faults and crashing on access violations.
 void Process::executeNext(int core, MemoryManager* memory) {
     if (finished || sleepTicks > 0) return;
 
@@ -252,7 +236,7 @@ void Process::executeNext(int core, MemoryManager* memory) {
         Frame& top = frames.back();
         const std::vector<Instruction>& block = currentBlock();
 
-        if (top.pc == block.size()) {           // end of block: go again or leave
+        if (top.pc == block.size()) {
             top.pc = 0;
             if (--top.repeatsLeft == 0) frames.pop_back();
             continue;
@@ -267,7 +251,7 @@ void Process::executeNext(int core, MemoryManager* memory) {
 
         try {
             if (!run(ins, core, memory)) {
-                --top.pc;                       // page fault: retry same instruction next tick
+                --top.pc;
                 return;
             }
         } catch (const AccessViolation& e) {
@@ -286,14 +270,13 @@ void Process::executeNext(int core, MemoryManager* memory) {
         finishIfDone();
         return;
     }
-    finished = true;                            // no program was ever loaded
+    finished = true;
 }
 
 void Process::tickSleep() {
     if (sleepTicks > 0 && --sleepTicks == 0) finishIfDone();
 }
 
-// Khyle: reads a declared symbol's uint16 value from MemoryManager or local fallback storage.
 bool Process::readSymbol(const std::string& var, uint16_t& value, MemoryManager* memory) const {
     auto it = symbolOffsets.find(var);
     if (it == symbolOffsets.end()) return false;
@@ -302,7 +285,6 @@ bool Process::readSymbol(const std::string& var, uint16_t& value, MemoryManager*
     return true;
 }
 
-// Khyle: reads a variable from the 64-byte symbol table, auto-declaring as 0 if room remains.
 bool Process::readVar(const std::string& var, uint16_t& value, MemoryManager* memory) {
     auto it = symbolOffsets.find(var);
     if (it != symbolOffsets.end()) {
@@ -311,7 +293,6 @@ bool Process::readVar(const std::string& var, uint16_t& value, MemoryManager* me
         return true;
     }
 
-    // Auto-declare as 0 if the symbol table still has room (up to 32 variables).
     if (symbolOffsets.size() >= MAX_SYMBOLS) {
         value = 0;
         return true;
@@ -327,7 +308,6 @@ bool Process::readVar(const std::string& var, uint16_t& value, MemoryManager* me
     return true;
 }
 
-// Khyle: writes a uint16 value to the 64-byte symbol table, skipping new variables past 32.
 bool Process::writeVar(const std::string& var, uint16_t value, MemoryManager* memory) {
     auto it = symbolOffsets.find(var);
     if (it != symbolOffsets.end()) {
@@ -336,7 +316,6 @@ bool Process::writeVar(const std::string& var, uint16_t value, MemoryManager* me
         return true;
     }
 
-    // Skip any new variable past the 32-variable (64-byte) symbol table limit.
     if (symbolOffsets.size() >= MAX_SYMBOLS) return true;
 
     const uint32_t offset = static_cast<uint32_t>(symbolOffsets.size() * 2);
@@ -349,7 +328,6 @@ bool Process::writeVar(const std::string& var, uint16_t value, MemoryManager* me
     return true;
 }
 
-// Khyle: resolves an operand literal or variable value (renamed from read to avoid clashing with READ).
 bool Process::readOperand(const Operand& operand, long long& value, MemoryManager* memory) {
     if (operand.var.empty()) {
         value = operand.value;
@@ -361,11 +339,10 @@ bool Process::readOperand(const Operand& operand, long long& value, MemoryManage
     return true;
 }
 
-// Khyle: executes a single instruction including READ/WRITE, returning false on a page fault.
 bool Process::run(const Instruction& ins, int core, MemoryManager* memory) {
     switch (ins.type) {
         case InstructionType::PRINT: {
-            // PRINT(varC) prints just the value; only a bare PRINT() gets the default text.
+            // only an empty PRINT() gets the hello world text
             std::string text = ins.msg.empty() && ins.var.empty()
                              ? "Hello world from " + name + "!" : ins.msg;
             if (!ins.var.empty()) {
@@ -397,7 +374,7 @@ bool Process::run(const Instruction& ins, int core, MemoryManager* memory) {
         case InstructionType::SLEEP:
             sleepTicks = ins.ticks;
             return true;
-        case InstructionType::FOR:              // handled by executeNext
+        case InstructionType::FOR:
             return true;
         case InstructionType::READ: {
             uint16_t val = 0;
@@ -415,9 +392,6 @@ bool Process::run(const Instruction& ins, int core, MemoryManager* memory) {
     return true;
 }
 
-// Spec: variables stay in memory until the process finishes. The instructions go
-// too, since a backlog of finished processes would otherwise keep them all. Logs
-// and line counts stay because process-smi still shows them.
 void Process::finishIfDone() {
     if (sleepTicks > 0 || currentLine < totalLines) return;
     finished = true;

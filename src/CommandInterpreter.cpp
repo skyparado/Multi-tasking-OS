@@ -1,6 +1,4 @@
-// ============================================================================
-// CommandInterpreter.cpp  -  Owner: Theo (MO2)
-// ============================================================================
+// Command parsing and dispatch - Theo
 #include "CommandInterpreter.h"
 #include "Config.h"
 #include "Console.h"
@@ -17,7 +15,7 @@
 
 namespace {
 
-const std::size_t MAX_SCREEN_C_INSTRUCTIONS = 50;   // spec: 1-50 instructions
+const std::size_t MAX_SCREEN_C_INSTRUCTIONS = 50;
 const int         MAX_FOR_DEPTH = 3;
 
 std::string trim(const std::string& s) {
@@ -38,7 +36,6 @@ bool isIdentifier(const std::string& s) {
     return true;
 }
 
-// Decimal, or hex with a 0x prefix (memory addresses are written as 0x500).
 bool parseNumber(const std::string& s, uint64_t& out) {
     const bool hex = s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
     const std::string digits = hex ? s.substr(2) : s;
@@ -51,8 +48,6 @@ bool parseNumber(const std::string& s, uint64_t& out) {
     return true;
 }
 
-// Split on any char in `seps`, but not inside "quotes", (parens) or [brackets].
-// Empty pieces are dropped.
 std::vector<std::string> splitTop(const std::string& s, const std::string& seps) {
     std::vector<std::string> parts;
     std::string cur;
@@ -73,13 +68,11 @@ std::vector<std::string> splitTop(const std::string& s, const std::string& seps)
     return parts;
 }
 
-// "(inner)" -> inner when the parens wrap the whole text, else the text as is.
 std::string stripParens(const std::string& s) {
     if (s.size() >= 2 && s.front() == '(' && s.back() == ')') return trim(s.substr(1, s.size() - 2));
     return s;
 }
 
-// A variable name, or a literal clamped to uint16.
 bool parseOperand(const std::string& tok, Operand& op) {
     if (isIdentifier(tok)) { op = Operand(tok.c_str()); return true; }
     uint64_t v = 0;
@@ -98,7 +91,6 @@ bool parseAddress(const std::string& tok, uint32_t& addr) {
 bool parseBlock(const std::string& text, int depth, std::vector<Instruction>& block,
                 std::string& error);
 
-// PRINT("msg"), PRINT(var), PRINT("msg" + var), PRINT() -- parens optional.
 bool parsePrint(const std::string& rest, Instruction& ins, std::string& error) {
     const std::vector<std::string> parts = splitTop(stripParens(rest), "+");
     std::string msg, var;
@@ -117,7 +109,6 @@ bool parsePrint(const std::string& rest, Instruction& ins, std::string& error) {
     return true;
 }
 
-// FOR([body; body], n) or FOR [body; body] n
 bool parseFor(const std::string& rest, int depth, Instruction& ins, std::string& error) {
     if (depth >= MAX_FOR_DEPTH) { error = "FOR loops nest at most 3 deep"; return false; }
     const std::string s = stripParens(rest);
@@ -155,7 +146,6 @@ bool parseInstruction(const std::string& text, int depth, Instruction& ins, std:
     if (op == "PRINT") return parsePrint(rest, ins, error);
     if (op == "FOR")   return parseFor(rest, depth, ins, error);
 
-    // The rest take plain arguments: "ADD a b c" or "ADD(a, b, c)".
     const std::vector<std::string> args =
         (!rest.empty() && rest.front() == '(') ? splitTop(stripParens(rest), ",")
                                                : splitTop(rest, " \t,");
@@ -189,7 +179,7 @@ bool parseInstruction(const std::string& text, int depth, Instruction& ins, std:
     if (op == "SLEEP") {
         uint64_t ticks = 0;
         if (!arity(1)) return false;
-        if (!parseNumber(args[0], ticks) || ticks > 255) return badArg(args[0]);   // uint8
+        if (!parseNumber(args[0], ticks) || ticks > 255) return badArg(args[0]);
         ins = Instruction::Sleep(static_cast<uint8_t>(ticks));
         return true;
     }
@@ -224,7 +214,6 @@ bool parseBlock(const std::string& text, int depth, std::vector<Instruction>& bl
     return true;
 }
 
-// screen -c's quoted text: drop the outer quotes and unescape \" and \\.
 std::string unquoteInstructions(std::string s) {
     s = trim(s);
     if (s.size() >= 2 && s.front() == '"' && s.back() == '"') s = s.substr(1, s.size() - 2);
@@ -236,7 +225,6 @@ std::string unquoteInstructions(std::string s) {
     return result;
 }
 
-// Next whitespace-separated token of `s` from `pos`; advances pos past it.
 std::string nextToken(const std::string& s, std::size_t& pos) {
     // \r too: input piped with Windows line endings leaves one on the last word.
     const std::size_t a = s.find_first_not_of(" \t\r\n", pos);
@@ -264,16 +252,13 @@ CommandInterpreter::CommandInterpreter(Config& cfg, Console& console,
     console.setScheduler(&scheduler);
 }
 
-// ----------------------------------------------------------------------------
-// parse: command + flag + argument
-// ----------------------------------------------------------------------------
 CommandInterpreter::ParsedCommand
 CommandInterpreter::parse(const std::string& line) {
     ParsedCommand pc;
     std::size_t pos = 0;
 
     pc.command = nextToken(line, pos);
-    if (pc.command.empty()) return pc;      // all fields empty
+    if (pc.command.empty()) return pc;
 
     std::size_t afterCommand = pos;
     const std::string second = nextToken(line, pos);
@@ -282,7 +267,6 @@ CommandInterpreter::parse(const std::string& line) {
 
     pc.rawArgument = trim(line.substr(pos));
 
-    // Join the remaining tokens (the argument) with single spaces.
     for (std::string tok = nextToken(line, pos); !tok.empty(); tok = nextToken(line, pos)) {
         if (!pc.argument.empty()) pc.argument += ' ';
         pc.argument += tok;
@@ -290,7 +274,6 @@ CommandInterpreter::parse(const std::string& line) {
     return pc;
 }
 
-// ----------------------------------------------------------------------------
 bool CommandInterpreter::parseProgram(const std::string& text, std::vector<Instruction>& program,
                                       std::string& error) {
     program.clear();
@@ -309,7 +292,6 @@ std::string CommandInterpreter::crashMessage(const Process& process) {
            "that occurred at " + process.crashTime + ". " + addr + " invalid.";
 }
 
-// ----------------------------------------------------------------------------
 void CommandInterpreter::doInitialize() {
     cfg = Config::loadFromFile("config.txt", out);
     scheduler.initialize();
@@ -333,7 +315,6 @@ void CommandInterpreter::doInitialize() {
             << cfg.batchUnitTicks << " ticks (batch-unit-ticks).\n";
 }
 
-// ----------------------------------------------------------------------------
 void CommandInterpreter::handleScreen(const ParsedCommand& pc) {
     if (pc.flag == "-s") {
         std::size_t pos = 0;
@@ -374,11 +355,10 @@ void CommandInterpreter::handleScreen(const ParsedCommand& pc) {
             out << "Process " << pc.argument << " not found.\n";
             return;
         }
-        if (snapshot.crashed) {   // checked first: a crashed process is also finished
+        if (snapshot.crashed) {   // crashed processes are also finished, so check this first
             out << crashMessage(snapshot) << "\n";
             return;
         }
-        // Spec: a finished process's screen can no longer be re-attached.
         if (snapshot.finished) {
             out << "Process " << pc.argument << " not found.\n";
             return;
@@ -393,11 +373,16 @@ void CommandInterpreter::handleScreen(const ParsedCommand& pc) {
     }
 }
 
-// screen -c <name> <memory> "<instructions>"
 void CommandInterpreter::createWithInstructions(const std::string& rawArgument) {
     std::size_t pos = 0;
     const std::string name = nextToken(rawArgument, pos);
-    const std::string mem = nextToken(rawArgument, pos);
+    const std::size_t afterName = pos;
+    std::string mem = nextToken(rawArgument, pos);
+    // spec sample has no size, so fall back to min-mem-per-proc
+    if (!mem.empty() && mem[0] == '"') {
+        pos = afterName;
+        mem = std::to_string(cfg.minMemPerProc);
+    }
     const std::string text = unquoteInstructions(rawArgument.substr(pos));
 
     if (name.empty()) {
@@ -429,8 +414,6 @@ void CommandInterpreter::createWithInstructions(const std::string& rawArgument) 
         << count << " instruction(s).\n";
 }
 
-// ----------------------------------------------------------------------------
-// Layout follows the spec's nvidia-smi style mockup.
 void CommandInterpreter::printMemorySummary() {
     const std::size_t cores = scheduler.coreCount();
     const std::size_t busy = scheduler.activeCoreCount();
@@ -446,7 +429,6 @@ void CommandInterpreter::printMemorySummary() {
         << "==================================================\n"
         << "Running processes and memory usage:\n"
         << line;
-    // Resident = pages in frames now; allocated = the process's whole address space.
     for (const Scheduler::ProcessInfo& p : scheduler.listProcesses()) {
         if (p.finished) continue;
         out << std::left << std::setw(16) << p.name
@@ -476,13 +458,11 @@ void CommandInterpreter::printVmstat() {
     row(mem.pagedOut,   "pages paged out");
 }
 
-// ----------------------------------------------------------------------------
 bool CommandInterpreter::handle(const std::string& line) {
     ParsedCommand pc = parse(line);
 
-    if (pc.command.empty()) return true;   // blank line -> ignore
+    if (pc.command.empty()) return true;
 
-    // --- Gate: before initialize, only 'initialize' and 'exit' are allowed ---
     if (!initialized) {
         if (pc.command == "initialize") { doInitialize(); return true; }
         if (pc.command == "exit")       { return false; }
@@ -490,12 +470,10 @@ bool CommandInterpreter::handle(const std::string& line) {
         return true;
     }
 
-    // --- Initialized: full command set ---
     if (pc.command == "initialize") {
         out << "Already initialized.\n";
         return true;
     }
-    // Inside a process screen only 'process-smi' (MO1 view) and 'exit' exist.
     if (console.isInProcessScreen()) {
         if (pc.command == "exit") {
             console.leaveProcessScreen();
@@ -513,7 +491,7 @@ bool CommandInterpreter::handle(const std::string& line) {
         handleScreen(pc);
         return true;
     }
-    if (pc.command == "screen-ls") {   // the spec and quiz also spell it this way
+    if (pc.command == "screen-ls") {
         console.printScreenLs();
         return true;
     }
@@ -525,7 +503,7 @@ bool CommandInterpreter::handle(const std::string& line) {
         printVmstat();
         return true;
     }
-    if (pc.command == "scheduler-start" || pc.command == "scheduler-test") {   // spec's former name
+    if (pc.command == "scheduler-start" || pc.command == "scheduler-test") {
         scheduler.start();
         return true;
     }

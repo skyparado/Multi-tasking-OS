@@ -816,6 +816,10 @@ static void test_mo2_interpreter() {
         out.str("");
         interp.handle("screen -c q4");
         check(contains(out.str(), "requires a memory size"), "screen -c without memory is a clear error");
+        out.str("");
+        interp.handle("screen -c q5 \"PRINT()\"");
+        check(contains(out.str(), "q5 created with " + std::to_string(cfg.minMemPerProc) + " bytes"),
+              "screen -c without a size (the spec's sample) uses min-mem-per-proc");
 
         bool sized = false;
         for (const auto& row : sched.listProcesses())
@@ -895,6 +899,7 @@ static void test_memory() {
         check(!mm.access(1, 0x80), "page 2 faults with no free frame");
         MemoryManager::Stats s = mm.stats();
         check(s.pagedIn == 3 && s.pagedOut == 1, "3 pages paged in, 1 paged out");
+        mm.flush();
         const std::string file = readFile(store);
         check(contains(file, "[pid 1, page 0") && contains(file, "2A 00"),
               "evicted page 0 (oldest, FIFO) is in the backing store file with its data");
@@ -904,10 +909,28 @@ static void test_memory() {
         check(mm.stats().pagedOut == 2, "bringing page 0 back evicted page 1 (next oldest)");
 
         mm.release(1);
+        mm.flush();
         s = mm.stats();
         check(s.usedBytes == 0 && s.freeBytes == 128, "release frees every frame");
         check(contains(readFile(store), "0 page(s)"), "release clears the process's backing-store pages");
         check(mm.allocate(1, 64), "a released pid can allocate again");
+    }
+
+    {
+        // admit/suspend: only what fits gets a core, running pages never get evicted
+        MemoryManager mm(256, 64, store);   // 4 frames
+        check(mm.allocate(1, 128) && mm.allocate(2, 128) && mm.allocate(3, 512) && mm.allocate(4, 64),
+              "allocate 4 pids");
+        check(!mm.admit(3), "a process bigger than physical memory is never admitted");
+        check(mm.admit(1) && mm.admit(2) && !mm.admit(4), "admission stops at the frame count");
+        check(mm.stats().usedBytes == 0, "admit loads nothing (demand paging)");
+        check(!mm.access(1, 0) && !mm.access(1, 64) && !mm.access(2, 0) && !mm.access(2, 64),
+              "running processes fault their pages in");
+        mm.suspend(1);
+        check(mm.admit(4) && !mm.access(4, 0) && mm.residentBytes(2) == 128 && mm.residentBytes(1) == 64,
+              "a fault evicts the off-core process's oldest page, never a running one");
+        mm.flush();
+        check(contains(readFile(store), "[pid 1, page 0"), "the evicted page is in the backing store");
     }
 
     {

@@ -1,6 +1,4 @@
-// ============================================================================
-// MemoryManager.cpp  -  Owner: Sky
-// ============================================================================
+// Demand paging memory manager - Sky
 #include "MemoryManager.h"
 
 #include <algorithm>
@@ -25,7 +23,7 @@ MemoryManager::MemoryManager(uint32_t maxOverallMem, uint32_t memPerFrame,
         throw std::invalid_argument("max-overall-mem must hold at least one mem-per-frame frame");
     frames.resize(maxOverallMem / memPerFrame);
     physical.resize(frames.size() * frameSize);
-    saveBackingStore();   // start each run with an empty, readable file
+    saveBackingStore();
 }
 
 bool MemoryManager::isValidMemSize(uint64_t bytes) {
@@ -51,10 +49,13 @@ void MemoryManager::release(int pid) {
     loadOrder.erase(std::remove_if(loadOrder.begin(), loadOrder.end(),
                                    [&](int f) { return frames[f].pid == -1; }),
                     loadOrder.end());
-    backingStore.erase(backingStore.lower_bound({pid, 0}),
-                       backingStore.lower_bound({pid + 1, 0}));
+    const auto first = backingStore.lower_bound({pid, 0});
+    const auto last = backingStore.lower_bound({pid + 1, 0});
+    const bool hadStored = first != last;
+    backingStore.erase(first, last);
     spaces.erase(it);
-    saveBackingStore();
+    running.erase(pid);
+    if (hadStored) dirty = true;
 }
 
 bool MemoryManager::access(int pid, uint32_t addr) {
@@ -66,8 +67,7 @@ bool MemoryManager::access(int pid, uint32_t addr) {
 bool MemoryManager::readU16(int pid, uint32_t addr, uint16_t& value) {
     std::lock_guard<std::mutex> lock(mutex);
     Space& space = spaceFor(pid, addr, 2);
-    // shortcut: a uint16 that straddles two pages never resolves with a single
-    // frame in the whole system; give max-overall-mem at least 2 frames.
+    // a uint16 across two pages needs at least 2 frames
     const bool hit0 = load(pid, addr / frameSize);
     const bool hit1 = load(pid, (addr + 1) / frameSize);
     if (!hit0 || !hit1 || space.pageTable[addr / frameSize] == NOT_LOADED) return false;
@@ -107,12 +107,26 @@ uint32_t MemoryManager::residentBytes(int pid) const {
     return loaded * frameSize;
 }
 
-// ----------------------------------------------------------------------------
 MemoryManager::Space& MemoryManager::spaceFor(int pid, uint32_t addr, uint32_t bytes) {
     auto it = spaces.find(pid);
     if (it == spaces.end() || uint64_t(addr) + bytes > it->second.size)
         throw AccessViolation(addr);
     return it->second;
+}
+
+bool MemoryManager::admit(int pid) {
+    std::lock_guard<std::mutex> lock(mutex);
+    size_t pages = spaces.at(pid).pageTable.size();
+    for (int other : running)
+        if (other != pid) pages += spaces.at(other).pageTable.size();
+    if (pages > frames.size()) return false;
+    running.insert(pid);
+    return true;
+}
+
+void MemoryManager::suspend(int pid) {
+    std::lock_guard<std::mutex> lock(mutex);
+    running.erase(pid);
 }
 
 bool MemoryManager::load(int pid, uint32_t page) {
@@ -125,14 +139,14 @@ bool MemoryManager::load(int pid, uint32_t page) {
     if (stored != backingStore.end()) {
         std::copy(stored->second.begin(), stored->second.end(), dst);
         backingStore.erase(stored);
+        dirty = true;
     } else {
-        std::fill(dst, dst + frameSize, 0);   // never written: reads as 0
+        std::fill(dst, dst + frameSize, 0);
     }
     frames[f] = Frame{pid, page};
     space.pageTable[page] = f;
     loadOrder.push_back(f);
     ++pagedIn;
-    saveBackingStore();
     return false;
 }
 
@@ -140,20 +154,32 @@ int MemoryManager::takeFrame() {
     for (size_t i = 0; i < frames.size(); ++i)
         if (frames[i].pid == -1) return static_cast<int>(i);
 
-    const int victim = loadOrder.front();     // FIFO: oldest loaded page goes
-    loadOrder.pop_front();
+    // FIFO, but don't steal pages from processes that are running
+    auto it = std::find_if(loadOrder.begin(), loadOrder.end(),
+                           [&](int f) { return !running.count(frames[f].pid); });
+    if (it == loadOrder.end()) it = loadOrder.begin();
+    const int victim = *it;
+    loadOrder.erase(it);
     Frame& frame = frames[victim];
     const uint8_t* src = &physical[static_cast<size_t>(victim) * frameSize];
     backingStore[{frame.pid, frame.page}].assign(src, src + frameSize);
     spaces.at(frame.pid).pageTable[frame.page] = NOT_LOADED;
     frame.pid = -1;
     ++pagedOut;
+    dirty = true;
     return victim;
 }
 
 uint8_t* MemoryManager::byteAt(const Space& space, uint32_t addr) {
     return &physical[static_cast<size_t>(space.pageTable[addr / frameSize]) * frameSize
                      + addr % frameSize];
+}
+
+void MemoryManager::flush() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!dirty) return;
+    saveBackingStore();
+    dirty = false;
 }
 
 void MemoryManager::saveBackingStore() const {

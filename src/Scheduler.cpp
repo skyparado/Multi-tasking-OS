@@ -9,7 +9,7 @@
 #include <algorithm>
 #include <random>
 
-static const int TICK_INTERVAL_MS = 50; // ms per cpu cycle
+static const int TICK_INTERVAL_MS = 50;
 
 Scheduler::Scheduler(const Config& cfg, std::ostream& out)
     : cfg(cfg), out(out) {
@@ -32,11 +32,9 @@ void Scheduler::initialize() {
         activeCoreTicks = 0;
         idleCoreTicks = 0;
 
-        // Config keeps both powers of 2 with mem-per-frame <= max-overall-mem.
         memory = std::make_unique<MemoryManager>(
             static_cast<uint32_t>(cfg.maxOverallMem), static_cast<uint32_t>(cfg.memPerFrame));
 
-        // create  number of cpu cores
         cores.clear();
 
         for (int i = 0; i < cfg.numCpu; i++) {
@@ -50,12 +48,10 @@ void Scheduler::initialize() {
         initialized = true;
     }
 
-    //start background cpu thread
     cpuThread = std::thread(&Scheduler::cpuLoop, this);
     logMessage("Scheduler initialized.");
 }
 
-//auto process generation
 void Scheduler::start() {
     {
         std::lock_guard<std::mutex> lock(schedulerMutex);
@@ -69,8 +65,6 @@ void Scheduler::start() {
     logMessage("Scheduler started.");
 }
 
-
-//disable auto process generation
 void Scheduler::stop() {
     bool wasRunning = false;
 
@@ -88,7 +82,6 @@ void Scheduler::stop() {
     }
 }
 
-// stop cpu thread and waits for it to finish
 void Scheduler::shutdown() {
     {
         std::lock_guard<std::mutex> lock(schedulerMutex);
@@ -107,19 +100,15 @@ void Scheduler::shutdown() {
     }
 }
 
-
-//check if scheduler is running
 bool Scheduler::isRunning() const {
     std::lock_guard<std::mutex> lock(schedulerMutex);
     return generatorEnabled;
 }
 
-//check if scheduler is initialized
 bool Scheduler::isInitialized() const {
     std::lock_guard<std::mutex> lock(schedulerMutex);
     return initialized;
 }
-
 
 bool Scheduler::createProcess(const std::string& name, uint32_t memSize,
                               std::vector<Instruction> program) {
@@ -136,15 +125,13 @@ bool Scheduler::createProcess(const std::string& name, uint32_t memSize,
     return true;
 }
 
-//check if process exists
 bool Scheduler::hasProcess(const std::string& name) const {
     std::lock_guard<std::mutex> lock(schedulerMutex);
     return processes.find(name) != processes.end();
 }
 
-//copy process state for console
 bool Scheduler::getProcessSnapshot(const std::string& name,Process& result) const {
-    
+
     std::lock_guard<std::mutex> lock(schedulerMutex);
 
     auto it = processes.find(name);
@@ -156,13 +143,11 @@ bool Scheduler::getProcessSnapshot(const std::string& name,Process& result) cons
     return true;
 }
 
-//count processes
 std::size_t Scheduler::processCount() const {
     std::lock_guard<std::mutex> lock(schedulerMutex);
     return processes.size();
 }
 
-//count finished processes
 std::size_t Scheduler::finishedProcessCount() const {
     std::lock_guard<std::mutex> lock(schedulerMutex);
     std::size_t count = 0;
@@ -175,7 +160,6 @@ std::size_t Scheduler::finishedProcessCount() const {
     return count;
 }
 
-//count unfinished processes
 std::size_t Scheduler::runningProcessCount() const {
     std::lock_guard<std::mutex> lock(schedulerMutex);
     std::size_t count = 0;
@@ -188,13 +172,11 @@ std::size_t Scheduler::runningProcessCount() const {
     return count;
 }
 
-//core count
 std::size_t Scheduler::coreCount() const {
     std::lock_guard<std::mutex> lock(schedulerMutex);
     return cores.size();
 }
 
-//active core count
 std::size_t Scheduler::activeCoreCount() const {
     std::lock_guard<std::mutex> lock(schedulerMutex);
     std::size_t count = 0;
@@ -208,19 +190,21 @@ std::size_t Scheduler::activeCoreCount() const {
 }
 
 void Scheduler::cpuLoop() {
+    //fixed tick rate, the cycle's own work doesn't add to it
+    auto nextTick = std::chrono::steady_clock::now();
     while (true) {
         {
             std::lock_guard<std::mutex> lock(schedulerMutex);
             if (shutdownRequested) {break;}
         }
         runOneCpuCycle();
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(TICK_INTERVAL_MS)
-        );
+        nextTick += std::chrono::milliseconds(TICK_INTERVAL_MS);
+        auto now = std::chrono::steady_clock::now();
+        if (nextTick < now) {nextTick = now;}
+        std::this_thread::sleep_until(nextTick);
     }
 }
 
-//complete one cpu cycle
 void Scheduler::runOneCpuCycle() {
     std::lock_guard<std::mutex> lock(schedulerMutex);
 
@@ -236,10 +220,8 @@ void Scheduler::runOneCpuCycle() {
         }
     }
 
-    //assign ready processes to cores
     assignReadyProcesses();
 
-    //execute each core
     for (Core& core : cores) {
         if (!core.processName.empty()) {
             activeCoreTicks++;
@@ -249,7 +231,6 @@ void Scheduler::runOneCpuCycle() {
         }
     }
 
-    //advance sleep timer for sleeping processes
     for (const std::string& name : sleepingAtStart) {
         auto it = processes.find(name);
         if (it == processes.end()) {
@@ -271,15 +252,13 @@ void Scheduler::runOneCpuCycle() {
         if (managed.process.finished) {
             managed.state = ProcessState::FINISHED;
             memory->release(managed.process.pid);
-            managed.memoryAllocated = false; //update memory allocation status
+            managed.memoryAllocated = false;
         }
     }
 
-    //generate new process
     if (generatorEnabled) {
     ticksSinceGeneration++;
 
-    // batch-unit-ticks defaults to 1: the spec's one process per batch-process-freq ticks.
     const uint64_t generationInterval = cfg.batchProcessFreq * cfg.batchUnitTicks;
 
     if (ticksSinceGeneration >= generationInterval) {
@@ -290,10 +269,13 @@ void Scheduler::runOneCpuCycle() {
 
     //refill cores freed this cycle, or screen -ls reads them as idle between cycles
     assignReadyProcesses();
+
+    memory->flush();
 }
 
-//assign ready processes to cores
 void Scheduler::assignReadyProcesses() {
+    std::deque<std::string> waiting;
+
     for (Core& core : cores) {
         if (!core.processName.empty()) {
             continue;
@@ -313,7 +295,6 @@ void Scheduler::assignReadyProcesses() {
                 continue;
             }
 
-            //allocate memory only when process gets a core
             if (!managed.memoryAllocated) {
                 if (!memory->allocate(managed.process.pid,managed.process.memSize)) {
                     managed.state = ProcessState::FINISHED;
@@ -325,6 +306,12 @@ void Scheduler::assignReadyProcesses() {
                 managed.memoryAllocated = true;
             }
 
+            //no room in memory, try again next cycle
+            if (!memory->admit(managed.process.pid)) {
+                waiting.push_back(name);
+                continue;
+            }
+
             managed.state = ProcessState::RUNNING;
 
             core.processName = name;
@@ -332,9 +319,9 @@ void Scheduler::assignReadyProcesses() {
             break;
         }
     }
+    readyQueue.insert(readyQueue.begin(), waiting.begin(), waiting.end());
 }
 
-// execute one cycle for a core
 void Scheduler::executeCore(Core& core) {
     auto it = processes.find(core.processName);
 
@@ -353,16 +340,18 @@ void Scheduler::executeCore(Core& core) {
 
     core.quantumUsed++;
 
-    //process waits before executing next instruction
     if (managed.delayRemaining > 0) {
         managed.delayRemaining--;
     }
     else {
         std::size_t previousLine = process.currentLine;
 
-        process.executeNext(core.id, memory.get());
+        //page fault: the page gets loaded and the instruction restarts (max 3 pages per instruction)
+        for (int tries = 0; tries < 4; tries++) {
+            process.executeNext(core.id, memory.get());
+            if (process.currentLine > previousLine || process.finished || process.sleepTicks > 0) {break;}
+        }
 
-        //flags for instruction and page fault
         bool instructionCompleted = process.currentLine > previousLine;
         bool pageFaulted = !instructionCompleted && !process.finished && process.sleepTicks == 0;
 
@@ -370,13 +359,12 @@ void Scheduler::executeCore(Core& core) {
             managed.delayRemaining = cfg.delaysPerExec;
         }
 
-        //page fault, retain core and retry
+        //still faulting, keep the core and retry next tick
         if (pageFaulted) {
             return;
         }
     }
 
-    //process is done
     if (process.finished) {
         managed.state = ProcessState::FINISHED;
         memory->release(process.pid);
@@ -385,14 +373,12 @@ void Scheduler::executeCore(Core& core) {
         return;
     }
 
-    //sleep instruction releases core
     if (process.sleepTicks > 0) {
         managed.state = ProcessState::SLEEPING;
         releaseCore(core);
         return;
     }
 
-    //rr sched
     if (cfg.scheduler == "rr" &&
         core.quantumUsed >= cfg.quantumCycles) {
 
@@ -403,12 +389,12 @@ void Scheduler::executeCore(Core& core) {
     }
 }
 
-
 void Scheduler::releaseCore(Core& core) {
+    auto it = processes.find(core.processName);
+    if (it != processes.end()) memory->suspend(it->second.process.pid);
     core.processName.clear();
     core.quantumUsed = 0;
 }
-
 
 void Scheduler::generateAutomaticProcess() {
     std::ostringstream nameStream;
@@ -420,16 +406,14 @@ void Scheduler::generateAutomaticProcess() {
 
     std::string name = nameStream.str();
 
-    //avoid overwriting an existing process
     if (processes.find(name) != processes.end()) {
         return;
     }
 
-    // no log line: this runs every tick and would flood the user's prompt
+    //no log here, it would spam the prompt
     addProcess(name);
 }
 
-// M in the spec: a power of 2 between min-mem-per-proc and max-mem-per-proc.
 uint32_t Scheduler::rollMemSize() const {
     int lo = 6, hi = 6;
     while ((1ULL << lo) < cfg.minMemPerProc) {lo++;}
@@ -446,7 +430,6 @@ bool Scheduler::addProcess(const std::string& name, uint32_t memSize,
     managed.process.pid = nextPid;
     managed.process.memSize = memSize != 0 ? memSize : rollMemSize();
 
-    //process isnt created if memory size is invalid
     if (!MemoryManager::isValidMemSize(managed.process.memSize)) {
         return false;
     }
@@ -482,7 +465,7 @@ MemoryManager::Stats Scheduler::memoryStats() const {
 std::vector<Scheduler::ProcessInfo> Scheduler::listProcesses() const {
     std::lock_guard<std::mutex> lock(schedulerMutex);
 
-    std::vector<std::pair<int, ProcessInfo>> rows; // pid, row
+    std::vector<std::pair<int, ProcessInfo>> rows;
     for (const auto& entry : processes) {
         const Process& p = entry.second.process;
         ProcessInfo info;
@@ -509,7 +492,6 @@ std::vector<Scheduler::ProcessInfo> Scheduler::listProcesses() const {
     return result;
 }
 
-//log scheduler messages
 void Scheduler::logMessage(const std::string& message) {
     std::lock_guard<std::mutex> lock(outputMutex);
 
